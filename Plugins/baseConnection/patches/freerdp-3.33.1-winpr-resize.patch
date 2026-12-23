@@ -1,0 +1,5 @@
+--- a/winpr/libwinpr/utils/stream.c
++++ b/winpr/libwinpr/utils/stream.c
+@@ -57 +57 @@ BOOL Stream_ResizeToCapacity(wStream* s, size_t size)
+-		CopyMemory(new_buf, s->buffer, s->capacity);
++		CopyMemory(new_buf, s->buffer, (old_capacity < new_capacity) ? old_capacity : new_capacity);

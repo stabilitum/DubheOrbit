@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "base-connection",
+  "name": "Base Connection Engine",
+  "version": "1.0.0",
+  "type": "built-in",
+  "category": "connection-engine",
+  "entry": "bin/base-connection-runner",
+  "runtime": "linux",
+  "runtimeMode": "spring-bean",
+  "enabledByDefault": true,
+  "description": "Linux-only built-in Guacamole connection engine for SSH, RDP and VNC remote sessions. Daemon owns authentication, ticket, session, policy and audit.",
+  "capabilities": [
+    "remote-ssh",
+    "remote-rdp",
+    "remote-vnc",
+    "guacd-engine",
+    "unix-socket-ipc"
+  ],
+  "ipc": {
+    "transport": "unix-socket",
+    "protocol": "guacd",
+    "path": "/run/devicemanage/guacd/guacd.sock"
+  },
+  "config": {
+    "path": "config/plugin.yml"
+  },
+  "runtimeData": {
+    "path": "runtime"
+  }
+}

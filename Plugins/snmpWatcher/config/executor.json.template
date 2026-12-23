@@ -1,0 +1,14 @@
+{
+  "server": {
+    "socketPath": "/run/devicemanage/snmp-watcher/executor.sock"
+  },
+  "database": {
+    "url": "postgres://adms_snmp_app:__SNMP_DATABASE_PASSWORD__@127.0.0.1:5432/adms_snmp"
+  },
+  "credentialKeyPath": "/opt/build/shared/plugin-config/snmp-watcher/credential.key",
+  "security": {
+    "callerSecrets": {
+      "adms-rdaemon": "__SNMP_EXECUTOR_RDAEMON_HMAC__"
+    }
+  }
+}

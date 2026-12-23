@@ -1,0 +1,14 @@
+[Unit]
+Description=ADMS ExtraConnection 文件与 Windows 管理协议入口
+
+[Socket]
+ListenStream=/run/devicemanage/extra-connection.sock
+SocketUser=adms-rdaemon
+SocketGroup=adms-rdaemon
+SocketMode=0600
+Accept=yes
+MaxConnections=16
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

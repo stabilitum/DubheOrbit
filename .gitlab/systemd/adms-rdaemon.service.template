@@ -1,0 +1,51 @@
+[Unit]
+Description=ADMS Rust Backend Control Plane
+After=network-online.target adms-base-connection.service adms-snmp-executor.service adms-snmp-watcher.service adms-storage-executor.service adms-identity-executor.service adms-idcl-executor.service
+Wants=network-online.target adms-base-connection.service adms-snmp-executor.service adms-snmp-watcher.service adms-storage-executor.service adms-identity-executor.service adms-idcl-executor.service
+
+[Service]
+Type=simple
+User=adms-rdaemon
+Group=adms-rdaemon
+SupplementaryGroups=adms-recordings-client adms-release-read adms-gateway-rdaemon adms-storage-client adms-rdaemon-snmp adms-auth-client adms-notify-client adms-idcl-client adms-gateway-test-client
+WorkingDirectory=__DEPLOY_ROOT__/current
+Environment=ADMS_CONFIG=__CONFIG_FILE__
+Environment=RECORDINGS_CONTROL_CREDENTIAL_PATH=__DEPLOY_ROOT__/shared/plugin-config/recordings-control/control.hmac
+ExecStartPre=+/usr/bin/install -d -o adms-rdaemon -g adms-recordings-client -m 0750 /run/devicemanage/recordings-control
+Environment=RUST_LOG=info
+Environment=ADMS_NOTIFICATION_SOCKET_PATH=/run/devicemanage/notification-executor/control.sock
+Environment=ADMS_NOTIFICATION_CREDENTIAL_PATH=__DEPLOY_ROOT__/shared/plugin-config/notification-clients/rdaemon.hmac
+StateDirectory=adms-dbx-drivers
+StateDirectoryMode=0755
+RuntimeDirectory=devicemanage/rdaemon
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+ExecStart=__DEPLOY_ROOT__/current/daemon/ADMS_RDaemon
+Restart=on-failure
+RestartSec=3s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadOnlyPaths=__DEPLOY_ROOT__/current __CONFIG_FILE__ __DEPLOY_ROOT__/shared/plugin-config/notification-clients/rdaemon.hmac
+ReadWritePaths=/run/devicemanage/rdaemon
+ReadWritePaths=/run/devicemanage/recordings-control
+# RDaemon 通过受控 Unix socket 调用各执行面；ProtectSystem=strict 下必须显式放行
+# 这些目录，否则即使 socket 的 UID/GID/mode 正确，connect(2) 仍会被沙箱拒绝。
+ReadWritePaths=/run/devicemanage/snmp-watcher
+ReadWritePaths=/run/devicemanage/storage-executor
+ReadWritePaths=/run/devicemanage/identity-executor
+ReadWritePaths=/run/devicemanage/notification-executor
+ReadWritePaths=/run/devicemanage/idcl-executor
+# A3 试连通道：RDaemon 只连接 Gateway 在该目录下创建的一次性试连 socket，
+# 不获得 guacd 的任何直接访问权。`-` 前缀表示目录尚未创建时不阻止本 unit 启动。
+ReadWritePaths=-/run/devicemanage/gateway-test
+ReadWritePaths=-/run/devicemanage/device-probe
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

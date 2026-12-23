@@ -1,0 +1,9 @@
+预设	标识	类型	执行器	版本	发布状态	真实实例	验收作业	端口	执行运行时	工作台操作	说明
+MySQL	mysql	mysql	mariadb	3.5.7	已适配	未实测	—	3306	随包 Java 21	test_connection, schemas, tables, columns, query, next, release, begin, commit, rollback, cancel, grid, update, design, apply	已适配试连、对象浏览、查询分页、事务和取消；尚未通过真实实例验证
+PostgreSQL	postgres	postgres	postgres	42.7.10	已适配	未实测	—	5432	随包 Java 21	test_connection, schemas, tables, columns, query, next, release, begin, commit, rollback, cancel, grid, update, design, apply	已适配试连、对象浏览、查询分页、事务和取消；尚未通过真实实例验证
+Redis	redis	redis	redis	1.9.3	已适配	未实测	—	6379	Go 子进程	test_connection, keys, value, createkey, keycommand	已适配单机 TLS 认证、键扫描、TTL、单键只读命令、字符串分段读取与新建；尚未通过真实实例验证
+MongoDB	mongodb	mongodb	mongodb	3.12.14	已适配	未实测	—	27017	随包 Java 21	test_connection, databases, collections, documents, insert, replace	已适配认证、集合浏览、文档分页、插入和条件替换；尚未通过真实实例验证
+SQL Server	sqlserver	sqlserver	sqlserver	13.2.1.jre11	已适配	未实测	—	1433	随包 Java 21	test_connection, schemas, tables, columns, query, next, release, begin, commit, rollback, cancel	已适配试连、对象浏览、查询分页、事务和取消；尚未通过真实实例验证
+Oracle	oracle	oracle	oracle	2.9.0	已适配	未实测	—	1521	Go 子进程	test_connection, schemas, tables, columns, query, next, release, begin, commit, rollback, cancel	已适配试连、对象浏览、查询分页、事务和取消；尚未通过真实实例验证
+MariaDB	mariadb	mysql	mariadb	3.5.7	已适配	未实测	—	3306	随包 Java 21	test_connection, schemas, tables, columns, query, next, release, begin, commit, rollback, cancel, grid, update, design, apply	已适配试连、对象浏览、查询分页、事务和取消；尚未通过真实实例验证
+Snowflake	snowflake	snowflake	snowflake	3.28.0	已适配	未实测	—	443	随包 Java 21	test_connection, schemas, tables, columns, query, next, release, begin, commit, rollback, cancel	已适配试连、对象浏览、查询分页、事务和取消；尚未通过真实实例验证

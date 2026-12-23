@@ -1,0 +1,6 @@
+stages:
+  - workspace-repair
+  - verify
+  - deploy
+  - release-preflight
+  - release-publish

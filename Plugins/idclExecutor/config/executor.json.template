@@ -1,0 +1,14 @@
+{
+  "server": {
+    "socketPath": "/run/devicemanage/idcl-executor/control.sock",
+    "allowedUsers": ["adms-rdaemon"]
+  },
+  "security": {
+    "callerSecrets": {
+      "adms-rdaemon": "__IDCL_EXECUTOR_HMAC_SECRET__"
+    }
+  },
+  "database": {
+    "url": "__IDCL_DATABASE_URL__"
+  }
+}

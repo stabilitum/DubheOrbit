@@ -1,0 +1,40 @@
+[Unit]
+Description=ADMS IDCL Executor
+After=network-online.target postgresql.service adms-notification-executor.service
+Wants=network-online.target adms-notification-executor.service
+
+[Service]
+Type=simple
+User=adms-idcl
+Group=adms-idcl
+SupplementaryGroups=adms-release-read adms-notify-client adms-idcl-client
+WorkingDirectory=__DEPLOY_ROOT__/current
+Environment=IDCL_EXECUTOR_CONFIG=__DEPLOY_ROOT__/shared/plugin-config/idcl-executor/executor.json
+Environment=RUST_LOG=info
+Environment=ADMS_NOTIFICATION_SOCKET_PATH=/run/devicemanage/notification-executor/control.sock
+Environment=ADMS_NOTIFICATION_CREDENTIAL_PATH=__DEPLOY_ROOT__/shared/plugin-config/notification-clients/idcl.hmac
+ExecStartPre=+/usr/bin/install -d -o adms-idcl -g adms-idcl-client -m 0750 /run/devicemanage/idcl-executor
+ExecStartPre=+/usr/bin/chown adms-idcl:adms-idcl-client /run/devicemanage/idcl-executor
+ExecStartPre=+/usr/bin/chmod 0750 /run/devicemanage/idcl-executor
+ExecStart=__DEPLOY_ROOT__/current/Plugins/idclExecutor/bin/idcl-executor
+Restart=on-failure
+RestartSec=3s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadOnlyPaths=__DEPLOY_ROOT__/current __DEPLOY_ROOT__/shared/plugin-config/idcl-executor/executor.json __DEPLOY_ROOT__/shared/plugin-config/notification-clients/idcl.hmac
+ReadWritePaths=/run/devicemanage/idcl-executor
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+MemoryMax=768M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

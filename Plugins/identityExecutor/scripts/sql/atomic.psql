@@ -1,0 +1,170 @@
+-- 仅通过 IAM 表的实际行变更生成事务内凭证。应用无权读写此表，也不能伪造删除前镜像。
+CREATE TABLE IF NOT EXISTS auth.iam_writes (
+  xid xid8 NOT NULL, principal_id text NOT NULL, tenant_id uuid NOT NULL,
+  kind text NOT NULL, username text NOT NULL, enabled boolean NOT NULL,
+  expected bigint, target bigint, actor text, invitation_id text, PRIMARY KEY (xid,principal_id)
+);
+CREATE OR REPLACE FUNCTION auth.capture_iam_write() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+  IF TG_OP='UPDATE' THEN
+    IF (OLD.id,OLD.tenant_id) IS DISTINCT FROM (NEW.id,NEW.tenant_id) THEN RAISE insufficient_privilege; END IF;
+    IF (OLD.username,OLD.status,OLD.authz_version) IS NOT DISTINCT FROM
+       (NEW.username,NEW.status,NEW.authz_version) THEN RETURN NULL; END IF;
+    IF NEW.authz_version<>OLD.authz_version+1 THEN RAISE serialization_failure; END IF;
+  END IF;
+  IF TG_OP='DELETE' THEN
+    INSERT INTO auth.iam_writes VALUES (pg_current_xact_id(),OLD.id,OLD.tenant_id,'revoke',
+      OLD.username,OLD.status,OLD.authz_version,NULL,nullif(current_setting('adms.actor_id',true),''),NULL);
+  ELSE
+    INSERT INTO auth.iam_writes VALUES (pg_current_xact_id(),NEW.id,NEW.tenant_id,
+      CASE WHEN TG_OP='INSERT' THEN 'create' ELSE 'advance' END,NEW.username,NEW.status,
+      CASE WHEN TG_OP='UPDATE' THEN OLD.authz_version END,NEW.authz_version,
+      nullif(current_setting('adms.actor_id',true),''),CASE WHEN TG_OP='INSERT' THEN NEW.invitation_code_id END);
+  END IF;
+  RETURN NULL;
+EXCEPTION WHEN unique_violation THEN
+  -- 不允许把尚未结算的两个身份变更合并为一次提交。
+  RAISE serialization_failure;
+END $$;
+CREATE OR REPLACE FUNCTION auth.require_iam_commit() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+  IF EXISTS (SELECT FROM auth.iam_writes WHERE xid=NEW.xid AND principal_id=NEW.principal_id) THEN
+    RAISE EXCEPTION 'missing_identity_commit' USING ERRCODE='23514';
+  END IF;
+  RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS require_iam_commit ON auth.iam_writes;
+CREATE CONSTRAINT TRIGGER require_iam_commit AFTER INSERT ON auth.iam_writes
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION auth.require_iam_commit();
+RESET ROLE;
+CREATE OR REPLACE TRIGGER capture_identity AFTER INSERT OR DELETE OR UPDATE OF id,tenant_id,username,status,authz_version
+  ON data.iam_users FOR EACH ROW EXECUTE FUNCTION auth.capture_iam_write();
+SET ROLE adms_auth_owner;
+
+CREATE OR REPLACE FUNCTION identity.stage_password(op uuid, actor_id text, subject text, version bigint,
+    login text, material text, realm uuid DEFAULT NULL, invitation text DEFAULT NULL) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+  IF op IS NULL OR NOT auth_audit.is_bounded_text(login,128) OR material IS NULL
+      OR left(material,10)<>'$argon2id$' OR (subject IS NULL)<>(version IS NULL) THEN
+    RAISE invalid_parameter_value;
+  END IF;
+  IF subject IS NOT NULL AND NOT EXISTS (SELECT FROM auth.auth_credentials
+        WHERE principal_id=subject AND credential_version=version) THEN RAISE serialization_failure; END IF;
+  INSERT INTO auth.prepared_passwords(operation_id,actor,principal_id,expected,username,password_hash,tenant_id,invitation_id)
+    VALUES(op,actor_id,subject,version,login,material,realm,invitation);
+END $$;
+
+CREATE OR REPLACE FUNCTION auth.require_actor_session(actor text,digest text,targets text[]) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE realm uuid; epoch bigint; deadline bigint;
+BEGIN
+  IF actor IS NULL OR digest IS NULL THEN RAISE insufficient_privilege; END IF;
+  SELECT c.tenant_id,s.session_epoch INTO realm,epoch FROM auth.auth_sessions s
+    JOIN auth.auth_credentials c ON c.principal_id=s.principal_id
+    WHERE s.session_id=digest AND s.principal_id=actor;
+  IF NOT FOUND OR NOT api.lock_identity_realm(realm,epoch) THEN RAISE insufficient_privilege; END IF;
+  IF actor<>'user-bootstrap-admin' AND (realm IS DISTINCT FROM nullif(current_setting('adms.tenant_id',true),'')::uuid
+    OR EXISTS(SELECT FROM auth.iam_writes w WHERE w.xid=pg_current_xact_id() AND w.principal_id=ANY(targets)
+      AND w.tenant_id<>realm)) THEN RAISE insufficient_privilege; END IF;
+  PERFORM FROM auth.auth_credentials c WHERE c.principal_id=ANY(array_append(targets,actor))
+    ORDER BY c.principal_id FOR UPDATE;
+  SELECT least(s.expires_at,s.absolute_expires_at) INTO deadline FROM auth.auth_sessions s
+    JOIN auth.auth_credentials c ON c.principal_id=s.principal_id
+    WHERE s.session_id=digest AND s.principal_id=actor AND s.session_epoch=epoch AND s.revoked_at IS NULL
+      AND s.screen_lock_id IS NULL AND c.enabled AND c.revoked_at IS NULL AND c.tenant_id=realm
+      AND c.credential_version=s.authz_version_snapshot FOR SHARE OF s;
+  IF NOT FOUND OR deadline<=(extract(epoch FROM clock_timestamp())*1000)::bigint THEN RAISE insufficient_privilege; END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION identity.commit_password(op uuid, subject text, actor_session text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE w auth.iam_writes%ROWTYPE; material text; normalized text; result text;
+  stamp bigint:=(extract(epoch FROM clock_timestamp())*1000)::bigint;
+BEGIN
+  DELETE FROM auth.iam_writes WHERE xid=pg_current_xact_id() AND principal_id=subject
+    AND actor IS NOT DISTINCT FROM nullif(current_setting('adms.actor_id',true),'')
+    AND kind IN ('create','advance') RETURNING * INTO w;
+  IF NOT FOUND THEN RAISE serialization_failure; END IF;
+  IF w.actor IS NULL THEN
+    IF actor_session IS NOT NULL OR w.kind<>'create' OR w.invitation_id IS NULL
+      OR w.tenant_id IS DISTINCT FROM nullif(current_setting('adms.tenant_id',true),'')::uuid
+      THEN RAISE insufficient_privilege; END IF;
+  ELSE
+    IF w.actor<>'user-bootstrap-admin' AND w.tenant_id IS DISTINCT FROM
+        nullif(current_setting('adms.tenant_id',true),'')::uuid THEN RAISE insufficient_privilege; END IF;
+    PERFORM auth.require_actor_session(w.actor,actor_session,ARRAY[subject]);
+    stamp:=(extract(epoch FROM clock_timestamp())*1000)::bigint;
+  END IF;
+  DELETE FROM auth.prepared_passwords p WHERE p.operation_id=op AND p.expires_at>clock_timestamp()
+    AND p.actor IS NOT DISTINCT FROM w.actor AND p.username=w.username
+    AND p.invitation_id IS NOT DISTINCT FROM w.invitation_id
+    AND (p.tenant_id=w.tenant_id OR (p.tenant_id IS NULL AND w.actor IS NOT NULL
+      AND current_setting('adms.platform_scope',true)='true'))
+    AND p.expected IS NOT DISTINCT FROM w.expected
+    AND ((w.kind='create' AND p.principal_id IS NULL AND w.target=0 AND subject<>'user-bootstrap-admin')
+      OR (w.kind='advance' AND p.principal_id=subject AND EXISTS (SELECT FROM auth.auth_credentials c
+        WHERE c.principal_id=subject AND c.tenant_id=w.tenant_id AND c.credential_version=w.expected)))
+    RETURNING p.password_hash INTO material;
+  IF NOT FOUND THEN RAISE serialization_failure; END IF;
+  normalized:=translate(w.username,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz');
+  IF w.kind='create' THEN
+    result:=auth.create_credential(subject,w.username,normalized,material,w.enabled,w.target,stamp,w.tenant_id);
+  ELSE
+    result:=auth.advance_credential(subject,w.username,normalized,material,w.enabled,w.expected,w.target,stamp);
+  END IF;
+  IF result IS NULL OR result NOT IN ('created','advanced') THEN RAISE serialization_failure; END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION identity.revoke_credentials(ids text[], versions bigint[], actor_session text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE stamp bigint:=(extract(epoch FROM clock_timestamp())*1000)::bigint; affected integer;
+BEGIN
+  IF cardinality(ids) IS NULL OR cardinality(ids)<1 OR cardinality(ids) IS DISTINCT FROM cardinality(versions)
+    THEN RAISE invalid_parameter_value; END IF;
+  PERFORM auth.require_actor_session(nullif(current_setting('adms.actor_id',true),''),actor_session,ids);
+  DELETE FROM auth.auth_credentials c USING auth.iam_writes w, unnest(ids,versions) AS v(id,version)
+    WHERE w.xid=pg_current_xact_id() AND w.kind='revoke' AND w.principal_id<>'user-bootstrap-admin'
+      AND w.actor IS NOT DISTINCT FROM nullif(current_setting('adms.actor_id',true),'')
+      AND (v.id,v.version)=(w.principal_id,w.expected)
+      AND (c.principal_id,c.tenant_id,c.credential_version)=(w.principal_id,w.tenant_id,w.expected);
+  GET DIAGNOSTICS affected=ROW_COUNT;
+  IF affected<>cardinality(ids) THEN RAISE serialization_failure; END IF;
+  UPDATE auth.auth_sessions SET revoked_at=stamp WHERE principal_id=ANY(ids) AND revoked_at IS NULL;
+  UPDATE auth.auth_tickets SET revoked_at=stamp WHERE principal_id=ANY(ids) AND consumed_at IS NULL AND revoked_at IS NULL;
+  PERFORM auth_audit.append_auth_event('auth.credential.revoked','principal',w.principal_id,
+    jsonb_build_object('credentialVersion',w.expected),stamp)
+    FROM auth.iam_writes w WHERE w.xid=pg_current_xact_id() AND w.principal_id=ANY(ids);
+  DELETE FROM auth.iam_writes WHERE xid=pg_current_xact_id() AND principal_id=ANY(ids);
+END $$;
+
+-- 同步非密码变更。按主键顺序锁定凭据，批量撤销，避免按成员往返 IPC。
+CREATE OR REPLACE FUNCTION identity.sync_credentials(ids text[], versions bigint[], actor_session text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE stamp bigint:=(extract(epoch FROM clock_timestamp())*1000)::bigint; affected integer;
+BEGIN
+  IF cardinality(ids) IS NULL OR cardinality(ids)<1 OR cardinality(ids) IS DISTINCT FROM cardinality(versions)
+    THEN RAISE invalid_parameter_value; END IF;
+  PERFORM auth.require_actor_session(nullif(current_setting('adms.actor_id',true),''),actor_session,ids);
+  UPDATE auth.auth_credentials c SET username=w.username,enabled=w.enabled,
+    normalized_username=translate(w.username,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),
+    credential_version=w.target,updated_at=stamp,revoked_at=CASE WHEN w.enabled THEN NULL ELSE stamp END
+  FROM auth.iam_writes w JOIN unnest(ids,versions) AS v(id,version)
+    ON (v.id,v.version)=(w.principal_id,w.expected)
+  WHERE w.xid=pg_current_xact_id() AND w.kind='advance' AND w.target=w.expected+1
+    AND w.actor IS NOT DISTINCT FROM nullif(current_setting('adms.actor_id',true),'')
+    AND (c.principal_id,c.tenant_id,c.credential_version)=(w.principal_id,w.tenant_id,w.expected);
+  GET DIAGNOSTICS affected=ROW_COUNT;
+  IF affected<>cardinality(ids) THEN RAISE serialization_failure; END IF;
+  UPDATE auth.auth_login_proofs SET revoked_at=stamp WHERE principal_id=ANY(ids) AND consumed_at IS NULL AND revoked_at IS NULL;
+  UPDATE auth.auth_sessions SET revoked_at=stamp WHERE principal_id=ANY(ids) AND revoked_at IS NULL;
+  UPDATE auth.auth_tickets SET revoked_at=stamp WHERE principal_id=ANY(ids) AND consumed_at IS NULL AND revoked_at IS NULL;
+  PERFORM auth_audit.append_auth_event('auth.credential.advanced','principal',w.principal_id,
+    jsonb_build_object('enabled',w.enabled,'credentialVersion',w.target),stamp)
+    FROM auth.iam_writes w WHERE w.xid=pg_current_xact_id() AND w.principal_id=ANY(ids);
+  DELETE FROM auth.iam_writes WHERE xid=pg_current_xact_id() AND principal_id=ANY(ids);
+END $$;
+
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA identity,auth,auth_audit FROM PUBLIC;

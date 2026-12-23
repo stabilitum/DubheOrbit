@@ -1,0 +1,24 @@
+[Unit]
+Description=ADMS 数据库标签会话
+PartOf=adms-database-workspace.socket
+
+[Service]
+ExecStart=__DEPLOY_ROOT__/current/Plugins/ExtraConnection/bin/extra-connection --database-workspace
+User=adms-extra-worker
+DynamicUser=yes
+SupplementaryGroups=adms-release-read
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+MemoryMax=192M
+TasksMax=32
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+LimitCORE=0

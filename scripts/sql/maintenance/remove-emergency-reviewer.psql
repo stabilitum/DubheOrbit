@@ -1,0 +1,14 @@
+-- 仅由独立安全管理渠道运行；撤任后保留历史案件和已提交的结论。
+\set ON_ERROR_STOP on
+BEGIN;
+SET LOCAL search_path=pg_catalog;
+SELECT set_config('adms.review_candidate', :'username', true);
+DO $$
+DECLARE removed text;
+BEGIN
+    DELETE FROM audit.emergency_reviewers r USING data.iam_users u
+        WHERE r.user_id=u.id AND u.username=current_setting('adms.review_candidate') RETURNING r.user_id INTO STRICT removed;
+    PERFORM audit.append_command_audit('platform.emergency.reviewer.removed','user',removed,
+        jsonb_build_object('databaseOperator',session_user),floor(extract(epoch FROM clock_timestamp())*1000)::bigint);
+END $$;
+COMMIT;

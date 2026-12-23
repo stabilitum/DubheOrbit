@@ -1,0 +1,6 @@
+\set ON_ERROR_STOP on
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL statement_timeout='60s';
+SET LOCAL row_security=off;
+\ir check-identity.sql
+ROLLBACK;

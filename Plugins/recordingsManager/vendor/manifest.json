@@ -1,0 +1,8 @@
+{
+  "version": "8.0.3",
+  "source": "https://ffmpeg.org/releases/ffmpeg-8.0.3.tar.xz",
+  "sha256": "6136812ea6d4e68bdba27e33c2a94382711cdf4f8602ffef056ff792bd6f9818",
+  "signerFingerprint": "FCF986EA15E6E293A5644F10B4322F04D67658D8",
+  "license": "LGPL-2.1-or-later",
+  "buildProfile": "禁用自动探测、网络、GPL/nonfree；锁定 OpenH264 与硬件 H.264 编码候选，仅启用受管管道和 fMP4"
+}

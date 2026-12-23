@@ -1,0 +1,29 @@
+\set ON_ERROR_STOP on
+BEGIN;
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30min';
+SET LOCAL ROLE adms_snmp_owner;
+LOCK TABLE audit.schema_migrations IN SHARE ROW EXCLUSIVE MODE;
+DO $$ BEGIN
+    IF current_database()<>'adms_snmp' OR to_regnamespace('telemetry') IS NOT NULL
+        OR to_regclass('data.snmp_device_origin') IS NULL
+        OR NOT EXISTS(SELECT FROM audit.schema_migrations WHERE filename='20261224_monitoring_origin.postgres.sql')
+        OR EXISTS(SELECT FROM audit.schema_migrations WHERE filename='20270307_sample_partitions.postgres.sql')
+    THEN RAISE EXCEPTION 'SNMP 迁移前置条件不满足'; END IF;
+END $$;
+\ir ../../Plugins/snmpWatcher/scripts/sql/20270307_sample_partitions.postgres.sql
+REVOKE ALL ON SCHEMA telemetry FROM adms_snmp_app;
+REVOKE ALL ON data.snmp_sample,telemetry.sample_archive FROM adms_snmp_app;
+GRANT SELECT ON data.snmp_latest TO adms_snmp_app;
+GRANT EXECUTE ON FUNCTION api.sample_buckets(text,text,bigint,bigint,integer) TO adms_snmp_app;
+INSERT INTO audit.schema_migrations(filename,applied_at)
+    VALUES('20270307_sample_partitions.postgres.sql',(extract(epoch FROM clock_timestamp())*1000)::bigint);
+\if :{?commit_samples}
+  \if :commit_samples
+    COMMIT;
+  \else
+    ROLLBACK;
+  \endif
+\else
+  ROLLBACK;
+\endif

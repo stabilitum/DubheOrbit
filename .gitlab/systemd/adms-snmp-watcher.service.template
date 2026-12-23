@@ -1,0 +1,43 @@
+[Unit]
+Description=ADMS SNMP Watcher
+After=network-online.target adms-snmp-executor.service
+Wants=network-online.target adms-snmp-executor.service
+
+[Service]
+Type=forking
+User=adms-snmp
+Group=adms-snmp
+SupplementaryGroups=adms-release-read adms-rdaemon-snmp
+WorkingDirectory=__DEPLOY_ROOT__/current
+# worker 仅通过 Executor Unix socket 读取当前不可变快照；配置与凭据不落盘。
+Environment=SNMP_WATCHER_EXECUTOR_SOCKET=/run/devicemanage/snmp-watcher/executor.sock
+Environment=SNMP_WATCHER_API_SOCKET=/run/devicemanage/snmp-watcher/worker.sock
+Environment=SNMP_WATCHER_RUNTIME_DIR=__DEPLOY_ROOT__/shared/runtime/snmp-watcher
+# 控制 API 的每请求调用方边界（FIX-13）：仅允许 RDaemon 的 UID 触发 reload / poll-now
+# 并读取 samples 与 status。占位符由 deploy.sh 的 render_unit 解析后注入。
+# 若该变量缺失，worker 会退化为"仅同 UID 可调用"，而不是放行任意组内进程。
+Environment=SNMP_WATCHER_CONTROL_UID=__ADMS_RDAEMON_UID__
+PIDFile=__DEPLOY_ROOT__/shared/runtime/snmp-watcher/snmp-watcher.pid
+ExecStartPre=+/usr/bin/install -d -o adms-snmp -g adms-rdaemon-snmp -m 0750 /run/devicemanage/snmp-watcher
+ExecStartPre=+/usr/bin/chown adms-snmp:adms-rdaemon-snmp /run/devicemanage/snmp-watcher
+ExecStartPre=+/usr/bin/chmod 0750 /run/devicemanage/snmp-watcher
+ExecStart=__DEPLOY_ROOT__/current/Plugins/snmpWatcher/bin/snmp-watcher-runner start
+ExecStop=__DEPLOY_ROOT__/current/Plugins/snmpWatcher/bin/snmp-watcher-runner stop
+ExecReload=__DEPLOY_ROOT__/current/Plugins/snmpWatcher/bin/snmp-watcher-runner reload
+Restart=on-failure
+RestartSec=3s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+KillMode=mixed
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadOnlyPaths=__DEPLOY_ROOT__/current
+ReadWritePaths=__DEPLOY_ROOT__/shared/runtime/snmp-watcher /run/devicemanage/snmp-watcher
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

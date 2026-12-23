@@ -1,0 +1,39 @@
+# 一个作业从重建前一直持锁到冒烟验收完成，流水线之间不能交错清理共享目标。
+deploy:full:
+  extends:
+    - .pipeline_input_contract
+    - .deploy_rules
+    - .locked_toolchain_cache
+  stage: deploy
+  resource_group: "adms-testing-target"
+  interruptible: false
+  retry: 0
+  timeout: 2h
+  environment:
+    name: "testing/adms"
+    deployment_tier: testing
+  script:
+    # 运行时在停服和清库之前完成离线校验与真实执行；后续只复制本次流水线的同一份产物。
+    - mkdir -m 0700 "$CI_PROJECT_DIR/.ci-ansible-$CI_PIPELINE_ID"
+    - bash Plugins/AnsibleRunner/package.sh "$CI_PROJECT_DIR/.ci-ansible-$CI_PIPELINE_ID"
+    - bash -o pipefail -c '.gitlab/scripts/install-deploy-adapter.sh 2>&1 | tee .ci-logs/install-deploy-adapter.log'
+    - mkdir -m 0700 "$CI_PROJECT_DIR/.ci-build-$CI_PIPELINE_ID"
+    - bash -o pipefail -c 'sudo -n /usr/local/sbin/adms-deploy build-frontend 2>&1 | tee .ci-logs/deploy-build-frontend.log'
+    - bash -o pipefail -c 'sudo -n /usr/local/sbin/adms-deploy build-rdaemon 2>&1 | tee .ci-logs/deploy-build-rdaemon.log'
+    - bash -o pipefail -c 'sudo -n /usr/local/sbin/adms-deploy build-plugins 2>&1 | tee .ci-logs/deploy-build-plugins.log'
+    - bash -o pipefail -c 'sudo -n /usr/local/sbin/adms-deploy preflight 2>&1 | tee .ci-logs/deploy-preflight.log'
+    - bash -o pipefail -c 'sudo -n /usr/local/sbin/adms-deploy activate 2>&1 | tee .ci-logs/deploy-activate.log'
+    - sudo -n -u adms-rdaemon env ADMS_SMOKE_SOCKETS="/run/devicemanage/identity-executor/control.sock:/run/devicemanage/idcl-executor/control.sock:/run/devicemanage/storage-executor/control.sock:/run/devicemanage/notification-executor/control.sock:/run/devicemanage/snmp-watcher/worker.sock:/run/devicemanage/snmp-watcher/executor.sock" python3 .gitlab/scripts/ci.py smoke sockets
+    - source .gitlab/scripts/lib.sh
+    - load_pipeline_inputs
+    - sudo -n -u adms-rdaemon python3 .gitlab/scripts/test-deployed-remote.py "$ADMS_DEPLOY_ROOT" "$CI_COMMIT_SHA-$CI_PIPELINE_ID"
+    - sudo -n -u adms-rdaemon python3 .gitlab/scripts/ci.py smoke gateway-test
+    - sudo -n -u adms-rdaemon python3 .gitlab/scripts/ci.py smoke raw-probes
+    - sudo -n -u adms-idcl python3 .gitlab/scripts/ci.py smoke idcl-db
+    - sudo -n -u adms-rdaemon python3 .gitlab/scripts/ci.py smoke jwe
+    - sudo -n -u adms-rdaemon python3 .gitlab/scripts/ci.py smoke identity-executor
+    - sudo -n -u adms-snmp-relay python3 .gitlab/scripts/ci.py smoke snmp-relay
+    - sudo -n -u adms-rdaemon python3 .gitlab/scripts/ci.py smoke recordings
+    - sudo -n -u adms-gateway python3 .gitlab/scripts/ci.py smoke recording-ingest
+    - sudo -n -u adms-gateway python3 .gitlab/scripts/ci.py smoke guacd-args
+    - install -m 0644 /etc/adms/web-probe/public-key.pem .ci-logs/web-probe-public-key.pem

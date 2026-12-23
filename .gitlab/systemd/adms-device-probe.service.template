@@ -1,0 +1,35 @@
+[Unit]
+Description=ADMS managed raw network probes
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=adms-probe
+Group=adms-gateway-test-client
+SupplementaryGroups=adms-release-read
+RuntimeDirectory=devicemanage/device-probe
+RuntimeDirectoryMode=0750
+Environment=ADMS_PROBE_SOCKET=/run/devicemanage/device-probe/control.sock
+Environment=ADMS_RDAEMON_UID=__ADMS_RDAEMON_UID__
+ExecStart=/usr/bin/python3 -B __DEPLOY_ROOT__/current/scripts/network/device-probe.py
+Restart=on-failure
+RestartSec=3
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=CAP_NET_RAW
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_PACKET
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryMax=64M
+TasksMax=8
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

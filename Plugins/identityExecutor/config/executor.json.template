@@ -1,0 +1,22 @@
+{
+  "server": {
+    "socketPath": "/run/devicemanage/identity-executor/control.sock",
+    "allowedUsers": ["adms-rdaemon", "adms-gateway"]
+  },
+  "database": {
+    "url": "__AUTH_DATABASE_URL__"
+  },
+  "security": {
+    "gatewayHmacSecret": "__GATEWAY_AUTH_HMAC_SECRET__",
+    "hmacSecret": "__IDENTITY_EXECUTOR_HMAC_SECRET__",
+    "sessionDigestSecret": "__AUTH_SESSION_DIGEST_SECRET__"
+  },
+  "authentication": {
+    "maxConcurrentPasswordChecks": "__AUTH_MAX_CONCURRENT_PASSWORD_CHECKS__",
+    "maxFailedAttempts": "__AUTH_MAX_FAILED_ATTEMPTS__",
+    "failureWindowSeconds": "__AUTH_FAILURE_WINDOW_SECONDS__",
+    "lockSeconds": "__AUTH_LOCK_SECONDS__",
+    "loginProofTtlSeconds": 60,
+    "cleanupRetentionSeconds": 86400
+  }
+}

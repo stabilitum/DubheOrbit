@@ -1,0 +1,218 @@
+geo $remote_addr $adms_local_source {
+    default 0;
+    127.0.0.1/32 1;
+    ::1/128 1;
+    __PANEL_NETWORK__ 1;
+}
+
+map $http_host $adms_default_panel {
+    default 0;
+    "__TLS_HOST__" 1;
+    "__TLS_HOST__:443" 1;
+}
+
+map "$adms_default_panel:$adms_local_source" $adms_local_panel {
+    default 0;
+    "1:1" 1;
+}
+
+map $http_host $adms_external_port {
+    default 443;
+    ~:([0-9]+)$ $1;
+}
+
+# ADMS nginx server 块，由 deploy.sh 渲染。SPA 来自原子 `current` Release 链接；API 代理至
+# RDaemon 回环监听，WebSocket 代理至 Gateway Unix socket。
+# 占位符：
+#   __DEPLOY_ROOT__  部署根目录（Web 根目录为 __DEPLOY_ROOT__/current/web）
+#   __BACKEND_PORT__ RDaemon 回环端口（默认 18085）
+#   __API_PREFIX__   API 路径前缀（默认 /api/v1）
+map $http_upgrade $adms_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+# 404 也可能位于 /web-static/，缓存策略必须按最终状态决定。
+map "$status:$uri" $adms_cache_control {
+    default "private, no-store";
+    ~^(200|304):/(index\.html)?$ "no-cache, must-revalidate";
+    ~^(200|206|304):/web-static/ "public, max-age=31536000, immutable";
+}
+
+map $uri $adms_auth_key {
+    default "";
+    __API_PREFIX__/auth/login $binary_remote_addr;
+    __API_PREFIX__/auth/authorize $binary_remote_addr;
+}
+limit_req_zone $adms_auth_key zone=adms_auto_auth:10m rate=30r/m;
+limit_req_zone $binary_remote_addr zone=adms_auto_api:10m rate=60r/s;
+limit_req_zone $binary_remote_addr zone=adms_auto_ws:10m rate=30r/m;
+limit_conn_zone $binary_remote_addr zone=adms_auto_conn:10m;
+
+server {
+    limit_req_status 429;
+    limit_conn_status 429;
+    limit_conn adms_auto_conn 100;
+    auth_request /_adms_panel_access;
+    # 仅处理入口自身的拒绝。上游 API 保留应用层状态码。
+    proxy_intercept_errors off;
+    error_page 403 = @adms_refused;
+    location @adms_refused {
+        auth_request off;
+        return 444;
+    }
+
+    location = /_adms_panel_access {
+        internal;
+        auth_request off;
+        if ($adms_local_panel) { return 204; }
+        proxy_pass http://127.0.0.1:__BACKEND_PORT__/internal/panel-access;
+        proxy_method GET;
+        proxy_pass_request_body off;
+        proxy_pass_request_headers off;
+        proxy_set_header Content-Length "";
+        proxy_set_header X-ADMS-Panel-IP $adms_default_panel;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Host $http_host;
+    }
+    proxy_hide_header Cache-Control;
+    add_header Cache-Control $adms_cache_control always;
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    ssl_certificate __TLS_CERT__;
+    ssl_certificate_key __TLS_KEY__;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+    # ADMS 响应头：由 scripts/security/proxy-policy.py 生成。
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()" always;
+    add_header Content-Security-Policy "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:" always;
+    # ADMS 响应头结束。
+    server_name __TLS_HOST__;
+
+    root __DEPLOY_ROOT__/current/web;
+    index index.html;
+
+    access_log /var/log/nginx/adms-access.log;
+    error_log  /var/log/nginx/adms-error.log;
+
+    # 唯一公开 WebSocket 数据面只交给独立 Gateway。
+    location = /ws/connection {
+        limit_req zone=adms_auto_ws burst=10 nodelay;
+        proxy_pass http://unix:/run/devicemanage/gateway/gateway.sock:/ws/connection;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $adms_connection_upgrade;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $adms_external_port;
+        proxy_set_header Forwarded "";
+        proxy_set_header Origin $http_origin;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 3600s;
+        # 101 使用本入口生成的响应头，每个字段只下发一次。
+        proxy_hide_header Strict-Transport-Security;
+        proxy_hide_header X-Frame-Options;
+        proxy_hide_header X-Content-Type-Options;
+        proxy_hide_header Referrer-Policy;
+        proxy_hide_header Permissions-Policy;
+        proxy_hide_header Content-Security-Policy;
+        proxy_hide_header Cache-Control;
+    }
+
+    # REST API + health probes.
+    location ~ ^__API_PREFIX__/remote/sessions/[A-Za-z0-9_-]+/files$ {
+        limit_req zone=adms_auto_api burst=120 nodelay;
+        client_max_body_size 524353536;
+        proxy_request_buffering off;
+        proxy_http_version 1.1;
+        proxy_read_timeout 900s;
+        proxy_send_timeout 900s;
+        proxy_pass http://127.0.0.1:__BACKEND_PORT__;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $adms_external_port;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+
+    location = __API_PREFIX__/system/settings/database-connections/drivers {
+        limit_req zone=adms_auto_api burst=120 nodelay;
+        client_max_body_size 7340032;
+        proxy_request_buffering on;
+        proxy_pass http://127.0.0.1:__BACKEND_PORT__;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $adms_external_port;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+
+    location = __API_PREFIX__/user-center/upload-avatar {
+        limit_req zone=adms_auto_api burst=120 nodelay;
+        client_max_body_size 1323827;
+        proxy_request_buffering on;
+        proxy_pass http://127.0.0.1:__BACKEND_PORT__;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $adms_external_port;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+
+    location __API_PREFIX__ {
+        limit_req zone=adms_auto_api burst=120 nodelay;
+        limit_req zone=adms_auto_auth burst=10 nodelay;
+        proxy_pass http://127.0.0.1:__BACKEND_PORT__;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $adms_external_port;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+    location /healthz {
+        allow 127.0.0.1;
+        allow ::1;
+        deny all;
+        proxy_pass http://127.0.0.1:__BACKEND_PORT__;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $adms_external_port;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+
+    # index.html must revalidate after an atomic Release switch; hashed assets may be cached.
+    location = /index.html {
+        try_files $uri =404;
+    }
+
+    location = / {
+        try_files /index.html =404;
+    }
+
+    # Missing hashed assets must be a real 404, never the SPA HTML fallback.
+    location /web-static/ {
+        try_files $uri =404;
+    }
+
+    # SPA history fallback.
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

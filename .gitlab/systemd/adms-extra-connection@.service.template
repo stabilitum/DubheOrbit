@@ -1,0 +1,25 @@
+[Unit]
+Description=ADMS ExtraConnection 单次授权协议请求
+PartOf=adms-extra-connection.socket
+
+[Service]
+ExecStart=__DEPLOY_ROOT__/current/Plugins/ExtraConnection/bin/extra-connection
+User=adms-extra-worker
+DynamicUser=yes
+SupplementaryGroups=adms-release-read
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=910
+MemoryMax=192M
+TasksMax=32
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+LimitCORE=0

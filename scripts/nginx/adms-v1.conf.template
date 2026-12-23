@@ -1,0 +1,374 @@
+map $http_host $adms_default_panel {
+    default 0;
+    "__SERVER_NAME__" 1;
+    "__SERVER_NAME__:443" 1;
+}
+
+map $http_host $adms_external_port {
+    default 443;
+    ~:([0-9]+)$ $1;
+}
+
+map $http_upgrade $adms_connection_upgrade {
+    default upgrade;
+    '' close;
+}
+
+map $http_x_request_id $adms_request_id {
+    default $request_id;
+    "~^[A-Za-z0-9._-]{1,64}$" $http_x_request_id;
+}
+
+log_format adms_json escape=json
+    '{"timestamp":"$time_iso8601",'
+    '"requestId":"$adms_request_id",'
+    '"remoteAddr":"$remote_addr",'
+    '"method":"$request_method",'
+    '"uri":"$uri",'
+    '"status":$status,'
+    '"bytesSent":$body_bytes_sent,'
+    '"requestTime":$request_time,'
+    '"upstreamStatus":"$upstream_status",'
+    '"upstreamTime":"$upstream_response_time"}';
+
+limit_req_zone $binary_remote_addr zone=adms_api:10m rate=__API_RATE_LIMIT__;
+limit_req_zone $binary_remote_addr zone=device_manage:10m rate=__AUTH_RATE_LIMIT__;
+limit_req_zone $binary_remote_addr zone=adms_ws:10m rate=__WS_RATE_LIMIT__;
+limit_conn_zone $binary_remote_addr zone=adms_connections:10m;
+
+upstream adms_rdaemon {
+    server __BACKEND_UPSTREAM__;
+    keepalive 32;
+}
+
+# 404 也可能位于 /web-static/，缓存策略必须按最终状态决定。
+map "$status:$uri" $adms_cache_control {
+    default "private, no-store";
+    ~^(200|304):/(index\.html)?$ "no-cache, must-revalidate";
+    ~^(200|206|304):/web-static/ "public, max-age=31536000, immutable";
+}
+
+server {
+    proxy_hide_header Cache-Control;
+    add_header Cache-Control $adms_cache_control always;
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name __SERVER_NAME__;
+    auth_request /_adms_panel_access;
+
+    location = /_adms_panel_access {
+        internal;
+        auth_request off;
+        if ($adms_default_panel) { return 204; }
+        proxy_pass http://adms_rdaemon/internal/panel-access;
+        proxy_method GET;
+        proxy_pass_request_body off;
+        proxy_pass_request_headers off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host $http_host;
+    }
+
+    root __WEB_ROOT__;
+    index index.html;
+    autoindex off;
+    server_tokens off;
+
+    access_log __NGINX_ACCESS_LOG__ adms_json;
+    error_log __NGINX_ERROR_LOG__ warn;
+
+    ssl_certificate __TLS_CERTIFICATE__;
+    ssl_certificate_key __TLS_PRIVATE_KEY__;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:ADMS_TLS:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+__REAL_IP_DIRECTIVES__
+__MTLS_DIRECTIVES__
+__PANEL_ACCESS_RULES__
+    add_header X-Request-ID $adms_request_id always;
+    # ADMS 响应头：由 scripts/security/proxy-policy.py 生成。
+__HSTS_DIRECTIVE__
+    add_header X-Frame-Options "DENY" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()" always;
+    add_header Content-Security-Policy "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self'__CSP_CONNECT_ORIGINS__; worker-src 'self' blob:" always;
+    # ADMS 响应头结束。
+
+    client_header_timeout 15s;
+    client_body_timeout 30s;
+    keepalive_timeout 65s;
+    reset_timedout_connection on;
+    limit_req_status 429;
+    limit_conn_status 429;
+    limit_req_dry_run __RATE_LIMIT_DRY_RUN__;
+
+    error_page 413 = @adms_error_413;
+    error_page 429 = @adms_error_429;
+    error_page 502 = @adms_error_502;
+    error_page 503 = @adms_error_503;
+    error_page 504 = @adms_error_504;
+
+    location = /api/v1 {
+        return 308 /api/v1/;
+    }
+
+    location ~ ^/api/v1/auth/(?:login|captcha|authorize)$ {
+        client_max_body_size __AUTH_MAX_BODY_BYTES__;
+        limit_req zone=device_manage burst=__AUTH_RATE_BURST__ nodelay;
+        limit_conn adms_connections __CONNECTION_LIMIT__;
+        proxy_pass http://adms_rdaemon;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $adms_external_port;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Request-ID $adms_request_id;
+        proxy_set_header Connection "";
+        proxy_hide_header X-Request-ID;
+        proxy_hide_header Cache-Control;
+        proxy_connect_timeout 5s;
+        proxy_send_timeout __API_TIMEOUT_SECONDS__s;
+        proxy_read_timeout __API_TIMEOUT_SECONDS__s;
+        proxy_buffering on;
+        proxy_request_buffering on;
+        proxy_intercept_errors on;
+    }
+
+    location ~ ^/api/v1/remote/sessions/[A-Za-z0-9_-]+/files$ {
+        client_max_body_size 524353536;
+        limit_req zone=adms_api burst=__API_RATE_BURST__ nodelay;
+        limit_conn adms_connections __CONNECTION_LIMIT__;
+        proxy_pass http://adms_rdaemon;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $adms_external_port;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Request-ID $adms_request_id;
+        proxy_set_header Connection "";
+        proxy_hide_header X-Request-ID;
+        proxy_hide_header Cache-Control;
+        proxy_connect_timeout 5s;
+        proxy_send_timeout 900s;
+        proxy_read_timeout 900s;
+        proxy_buffering on;
+        proxy_request_buffering off;
+        proxy_intercept_errors on;
+    }
+
+    location = /api/v1/system/settings/database-connections/drivers {
+        client_max_body_size 7340032;
+        limit_req zone=adms_api burst=__API_RATE_BURST__ nodelay;
+        limit_conn adms_connections __CONNECTION_LIMIT__;
+        proxy_pass http://adms_rdaemon;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $adms_external_port;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Request-ID $adms_request_id;
+        proxy_set_header Connection "";
+        proxy_hide_header X-Request-ID;
+        proxy_hide_header Cache-Control;
+        proxy_connect_timeout 5s;
+        proxy_send_timeout __UPLOAD_TIMEOUT_SECONDS__s;
+        proxy_read_timeout __UPLOAD_TIMEOUT_SECONDS__s;
+        proxy_buffering on;
+        proxy_request_buffering on;
+        proxy_intercept_errors on;
+    }
+
+    location ~ ^/api/v1/(?:user-center/upload-avatar|system/settings/customization/logo)$ {
+        client_max_body_size __UPLOAD_MAX_BODY_BYTES__;
+        limit_req zone=adms_api burst=__API_RATE_BURST__ nodelay;
+        limit_conn adms_connections __CONNECTION_LIMIT__;
+        proxy_pass http://adms_rdaemon;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $adms_external_port;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Request-ID $adms_request_id;
+        proxy_set_header Connection "";
+        proxy_hide_header X-Request-ID;
+        proxy_hide_header Cache-Control;
+        proxy_connect_timeout 5s;
+        proxy_send_timeout __UPLOAD_TIMEOUT_SECONDS__s;
+        proxy_read_timeout __UPLOAD_TIMEOUT_SECONDS__s;
+        proxy_buffering on;
+        proxy_request_buffering on;
+        proxy_intercept_errors on;
+    }
+
+    location /api/v1/ {
+        client_max_body_size __API_MAX_BODY_BYTES__;
+        limit_req zone=adms_api burst=__API_RATE_BURST__ nodelay;
+        limit_conn adms_connections __CONNECTION_LIMIT__;
+        proxy_pass http://adms_rdaemon;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $adms_external_port;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Request-ID $adms_request_id;
+        proxy_set_header Connection "";
+        proxy_hide_header X-Request-ID;
+        proxy_hide_header Cache-Control;
+        proxy_connect_timeout 5s;
+        proxy_send_timeout __API_TIMEOUT_SECONDS__s;
+        proxy_read_timeout __API_TIMEOUT_SECONDS__s;
+        proxy_buffering on;
+        proxy_request_buffering on;
+        proxy_intercept_errors on;
+    }
+
+    location = /ws/connection {
+        # 唯一公开 WebSocket 数据面，只交给独立 Gateway Unix socket。
+        # 此前本模板把 /ws/(remote|pty)（已停用入口）代理到 RDaemon，上游与路径均错误。
+        limit_req zone=adms_ws burst=__WS_RATE_BURST__ nodelay;
+        limit_conn adms_connections __CONNECTION_LIMIT__;
+        proxy_pass http://unix:/run/devicemanage/gateway/gateway.sock:/ws/connection;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $adms_external_port;
+        proxy_set_header Forwarded "";
+        proxy_set_header Origin $http_origin;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Request-ID $adms_request_id;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $adms_connection_upgrade;
+        proxy_hide_header X-Request-ID;
+        proxy_hide_header Cache-Control;
+        proxy_read_timeout __WEBSOCKET_IDLE_TIMEOUT_SECONDS__s;
+        proxy_send_timeout __WEBSOCKET_IDLE_TIMEOUT_SECONDS__s;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        # 101 使用本入口生成的响应头，每个字段只下发一次。
+        proxy_hide_header Strict-Transport-Security;
+        proxy_hide_header X-Frame-Options;
+        proxy_hide_header X-Content-Type-Options;
+        proxy_hide_header Referrer-Policy;
+        proxy_hide_header Permissions-Policy;
+        proxy_hide_header Content-Security-Policy;
+    }
+
+    location /ws/ {
+        return 404;
+    }
+
+    location = /healthz/live {
+__HEALTH_ACCESS_RULES__
+        proxy_pass http://adms_rdaemon;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $adms_external_port;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Request-ID $adms_request_id;
+        proxy_set_header Connection "";
+        proxy_hide_header X-Request-ID;
+        proxy_hide_header Cache-Control;
+        proxy_connect_timeout 2s;
+        proxy_send_timeout 5s;
+        proxy_read_timeout 5s;
+        proxy_intercept_errors off;
+    }
+
+    location = /healthz/ready {
+__HEALTH_ACCESS_RULES__
+        proxy_pass http://adms_rdaemon;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Port $adms_external_port;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Request-ID $adms_request_id;
+        proxy_set_header Connection "";
+        proxy_hide_header X-Request-ID;
+        proxy_hide_header Cache-Control;
+        proxy_connect_timeout 2s;
+        proxy_send_timeout 5s;
+        proxy_read_timeout 5s;
+        proxy_intercept_errors off;
+    }
+
+    location /healthz {
+        return 404;
+    }
+
+    location = /index.html {
+        try_files /index.html =404;
+    }
+
+    location = / {
+        try_files /index.html =404;
+    }
+
+    location /web-static/ {
+        try_files $uri =404;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    location ~ /\. {
+        deny all;
+    }
+
+    location @adms_error_413 {
+        internal;
+        default_type application/json;
+        return 413 '{"code":413,"message":"request body too large","data":null,"requestId":"$adms_request_id"}';
+    }
+
+    location @adms_error_429 {
+        internal;
+        default_type application/json;
+        return 429 '{"code":429,"message":"too many requests","data":null,"requestId":"$adms_request_id"}';
+    }
+
+    location @adms_error_502 {
+        internal;
+        default_type application/json;
+        return 502 '{"code":502,"message":"backend gateway unavailable","data":null,"requestId":"$adms_request_id"}';
+    }
+
+    location @adms_error_503 {
+        internal;
+        default_type application/json;
+        return 503 '{"code":503,"message":"service unavailable","data":null,"requestId":"$adms_request_id"}';
+    }
+
+    location @adms_error_504 {
+        internal;
+        default_type application/json;
+        return 504 '{"code":504,"message":"backend gateway timeout","data":null,"requestId":"$adms_request_id"}';
+    }
+}

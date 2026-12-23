@@ -1,0 +1,25 @@
+version: 1.1.0
+apiVersion: plugin-runner/v1
+compatibleDaemon: ">=0.0.1"
+id: snmp-watcher
+name: SNMP Watcher
+runtime: linux
+language: c
+entry: bin/snmp-watcher-runner
+worker: bin/snmp-watcher-worker
+executor: bin/snmp-executor
+source: src
+capabilities:
+  - snmp-v1-polling
+  - snmp-v2c-polling
+  - snmp-v3-polling
+  - snmp-trap-listener
+  - snmp-trap-udp-ingest
+  - snmp-get-batching
+  - snmp-walk-getbulk
+  - local-http-api
+  - hot-reload
+  - multi-target-polling
+  - postgres-execution-plane
+  - immutable-config-snapshot
+  - credential-lease

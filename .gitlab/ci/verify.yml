@@ -1,0 +1,2535 @@
+# Merge-request verification gate. Decoupled from deploy/release: no pipeline inputs, no deploy
+# root, no database reset, no fixed-runner lock, no service mutation. All checks run on the Linux
+# test Runner; local Windows testing is prohibited by the project contract.
+
+.verify_contract:
+  tags:
+    - "Linux"
+    - "NodeJS"
+    - "GCC"
+    - "Rust"
+    - "ADMS-Published"
+  timeout: 30m
+  interruptible: true
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+      - scheduler_failure
+      - api_failure
+  variables:
+    GIT_STRATEGY: "clone"
+    GIT_DEPTH: "0"
+    GIT_CHECKOUT: "true"
+    # Runner 旧工作区可能含有失败部署以 root 写入的诊断文件；避免 checkout 阶段
+    # 先 chmod/clean 该文件而直接失败。部署脚本已不再向工作区写 root-owned 文件。
+    GIT_CLEAN_FLAGS: "none"
+    FF_TIMESTAMPS: "true"
+    COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+  before_script:
+    - mkdir -p .ci-logs
+    - chmod +x .gitlab/scripts/*.sh
+    - export PATH="${HOME:?HOME is required}/.cargo/bin:/usr/local/cargo/bin:/opt/rust/bin:/usr/local/sbin:/usr/sbin:/sbin:$PATH"
+  after_script:
+    - bash .gitlab/scripts/after-job.sh "$CI_JOB_STATUS" "$CI_JOB_NAME" 2>&1 | tee -a ".ci-logs/after-job-${CI_JOB_ID}.log" || true
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - .ci-logs/
+
+# 只存经过内容摘要核对的发行归档；运行环境由每个作业重新创建。
+.locked_toolchain_cache:
+  cache:
+    - &rust_cache
+      key:
+        prefix: "ci-$CI_PROJECT_ID-$CI_RUNNER_ID-$CI_COMMIT_REF_PROTECTED"
+        files:
+          - .gitlab/toolchains/rust-linux-x64.json
+      paths:
+        - .cache/ci-deps/rust/*.archive
+      when: always
+    - &node_cache
+      key:
+        prefix: "ci-$CI_PROJECT_ID-$CI_RUNNER_ID-$CI_COMMIT_REF_PROTECTED"
+        files:
+          - .gitlab/toolchains/node-linux-x64.json
+      paths:
+        - .cache/ci-deps/node/*.archive
+      when: always
+
+.verify_rules:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - when: never
+
+verify:workspace-repair:
+  stage: workspace-repair
+  tags:
+    - "Linux"
+    - "NodeJS"
+    - "GCC"
+    - "Rust"
+    - "ADMS-Published"
+  timeout: 5m
+  interruptible: true
+  variables:
+    GIT_STRATEGY: "none"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - when: never
+  script:
+    - |
+      stale="$CI_PROJECT_DIR/.ci-logs/activation-summary.json"
+      if [[ -e "$stale" || -L "$stale" ]]; then
+        sudo -n rm -f -- "$stale"
+      fi
+
+verify:toolchain-bootstrap:
+  extends:
+    - .verify_contract
+    - .locked_toolchain_cache
+  # 先反馈源码与浏览器错误，再从空安装目录验证锁定发行包。
+  needs:
+    - job: "verify:browser"
+      artifacts: false
+    - job: "verify:rdaemon"
+      artifacts: false
+  timeout: 2h
+  stage: verify
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - .gitlab/scripts/*toolchain*.sh
+        - .gitlab/scripts/install-node-lts.py
+        - .gitlab/scripts/install-rust.py
+        - .gitlab/scripts/locked_assets.py
+        - .gitlab/toolchains/rust-linux-x64.json
+        - .gitlab/toolchains/node-linux-x64.json
+    - when: never
+  script:
+    - bash .gitlab/scripts/test-toolchain-bootstrap.sh
+
+verify:tenant-boundaries:
+  cache: *rust_cache
+  extends:
+    - .verify_contract
+    - .verify_rules
+  stage: verify
+  script:
+    - bash .gitlab/scripts/test-tenant-boundaries.sh
+
+verify:ci:
+  extends:
+    - .verify_contract
+    - .verify_rules
+  stage: verify
+  script:
+    - bash .gitlab/scripts/test-deploy-sha.sh
+    - python3 .gitlab/scripts/test-node-download.py
+    - python3 .gitlab/scripts/test-plugin-layout.py
+    - python3 .gitlab/scripts/test-auth-config-contract.py
+    - python3 .gitlab/scripts/test-gateway-test-smoke.py
+    - python3 scripts/security/proxy-policy.py
+    - python3 .gitlab/scripts/test-web-probe.py
+    - python3 .gitlab/scripts/test-recording-ingest-smoke.py
+    - python3 .gitlab/scripts/test-runtime-release.py
+    - python3 .gitlab/scripts/test-device-probe.py
+    - python3 .gitlab/scripts/test-snmp-relay-contract.py
+    - python3 .gitlab/scripts/test-recordings-release.py
+    - |
+      python3 - <<'PY'
+      import json
+      import posixpath
+      import re
+      from pathlib import Path
+
+      script = Path('.gitlab/scripts/reset-development.sh').read_text(encoding='utf-8')
+      pipeline = Path('.gitlab-ci.yml').read_text(encoding='utf-8')
+      inputs_writer = Path('.gitlab/scripts/write-inputs.sh').read_text(encoding='utf-8')
+      gitignore = Path('.gitignore').read_text(encoding='utf-8')
+      codeowners = Path('.gitlab/CODEOWNERS').read_text(encoding='utf-8')
+      contributing = Path('CONTRIBUTING.md').read_text(encoding='utf-8')
+      readme = Path('README.md').read_text(encoding='utf-8')
+      ci_readme = Path('.gitlab/README.md').read_text(encoding='utf-8')
+      if 'CI_PIPELINE_SOURCE == "web" && "$[[ inputs.workflow ]]" == "全量部署"' not in pipeline:
+          raise SystemExit('workflow.rules 必须允许 protected main 上的 Web 全量部署')
+      if '($CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "web") && "$[[ inputs.workflow ]]" == "全量部署"' not in pipeline:
+          raise SystemExit('deploy rules 必须允许 API 或 Web 全量部署')
+      load_position = script.index('load_pipeline_inputs')
+      root_position = script.index('readonly ROOT=')
+      if load_position > root_position:
+          raise SystemExit('reset-development.sh 必须先加载 Pipeline Inputs，再读取 ADMS_DEPLOY_ROOT')
+
+      deploy = Path('.gitlab/scripts/deploy.sh').read_text(encoding='utf-8')
+      script_library = Path('.gitlab/scripts/lib.sh').read_text(encoding='utf-8')
+      helper = Path('.gitlab/scripts/adms-activate.template').read_text(encoding='utf-8')
+      validator = Path('.gitlab/scripts/activation-manifest.py').read_text(encoding='utf-8')
+      preflight = Path('.gitlab/scripts/preflight.sh').read_text(encoding='utf-8')
+      deploy_jobs = Path('.gitlab/ci/deploy.yml').read_text(encoding='utf-8')
+      after_job = Path('.gitlab/scripts/after-job.sh').read_text(encoding='utf-8')
+      adapter_installer = Path('scripts/install/adms-deploy-adapter.sh').read_text(encoding='utf-8')
+      release_script = Path('.gitlab/scripts/release.sh').read_text(encoding='utf-8')
+      rdaemon_lib = Path('RDaemon/src/lib.rs').read_text(encoding='utf-8')
+      auth_repository = Path('RDaemon/src/repository/auth.rs').read_text(encoding='utf-8')
+      auth_service = Path('RDaemon/src/service/auth.rs').read_text(encoding='utf-8')
+      rdaemon_state = Path('RDaemon/src/state.rs').read_text(encoding='utf-8')
+      security_contract = Path('RDaemon/src/security/mod.rs').read_text(encoding='utf-8')
+      main_api = Path('scripts/sql/api.postgres.sql').read_text(encoding='utf-8')
+      gateway = Path('RDaemon/src/bin/base_connection_gateway.rs').read_text(encoding='utf-8')
+      gateway_lifecycle = Path('RDaemon/src/gateway_lifecycle.rs').read_text(encoding='utf-8')
+      remote_service = Path('RDaemon/src/service/remote.rs').read_text(encoding='utf-8')
+      websocket_url = Path('Web/src/lib/terminal-protocol.ts').read_text(encoding='utf-8')
+      remote_workspace = Path('Web/src/routes/(main)/(app)/terminal/route.tsx').read_text(encoding='utf-8')
+      remote_pane = Path('Web/src/routes/(main)/(app)/terminal/-session.tsx').read_text(encoding='utf-8')
+      for view in (remote_workspace, remote_pane):
+          for implementation_name in ('Guacamole', 'Base-Connection', 'guacd'):
+              if implementation_name.lower() in view.lower():
+                  raise SystemExit(f'远程控制台不得向用户显示实现名称：{implementation_name}')
+          if 'float-tools' in view or 'remote-hud' in view:
+              raise SystemExit('远程控制台不得恢复浮动工具面板或多胶囊 HUD')
+      if remote_workspace.count('aria-label="工作区状态"') != 1:
+          raise SystemExit('远程控制台必须只保留一个紧凑状态栏')
+      webserver = Path('.gitlab/scripts/webserver.sh').read_text(encoding='utf-8')
+      main_schema = Path('scripts/sql/schema.postgres.sql').read_text(encoding='utf-8')
+      main_initializer = Path('scripts/sql/init.postgres.sh').read_text(encoding='utf-8')
+      runtime_config = Path('conf.yml').read_text(encoding='utf-8')
+      snmp_service = Path('.gitlab/systemd/adms-snmp-watcher.service.template').read_text(encoding='utf-8')
+      snmp_executor = Path('Plugins/snmpWatcher/src/executor.rs').read_text(encoding='utf-8')
+      snmp_worker_header = Path('Plugins/snmpWatcher/src/config/config.h').read_text(encoding='utf-8')
+      snmp_worker_config = Path('Plugins/snmpWatcher/src/config/config.c').read_text(encoding='utf-8')
+      snmp_worker_server = Path('Plugins/snmpWatcher/src/http/http_server.c').read_text(encoding='utf-8')
+      snmp_snapshot_client = Path('Plugins/snmpWatcher/src/snapshot/snapshot_client.c').read_text(encoding='utf-8')
+      snmp_poll = Path('Plugins/snmpWatcher/src/snmp/snmp_poll.c').read_text(encoding='utf-8')
+      rdaemon_config = Path('RDaemon/src/config.rs').read_text(encoding='utf-8')
+      snmp_host = Path('RDaemon/src/service/plugins.rs').read_text(encoding='utf-8')
+      snmp_manifest = Path('Plugins/snmpWatcher/manifest.yml').read_text(encoding='utf-8')
+      snmp_descriptor = Path('Plugins/snmpWatcher/plugin.json').read_text(encoding='utf-8')
+      snmp_schema = Path('Plugins/snmpWatcher/scripts/sql/schema.postgres.sql').read_text(encoding='utf-8')
+      snmp_api = Path('Plugins/snmpWatcher/scripts/sql/api.postgres.sql').read_text(encoding='utf-8')
+      snmp_oid_import = Path('RDaemon/src/service/snmp_oid_import.rs').read_text(encoding='utf-8')
+      snmp_oid_domain = Path('RDaemon/src/domain/snmp.rs').read_text(encoding='utf-8')
+      snmp_monitoring_page = Path('Web/src/routes/(main)/(app)/assets/devices/-wizard.tsx').read_text(encoding='utf-8')
+      snmp_initializer = Path('Plugins/snmpWatcher/scripts/sql/init.postgres.sh').read_text(encoding='utf-8')
+      snmp_migrations = Path('Plugins/snmpWatcher/scripts/sql/MIGRATIONS.md').read_text(encoding='utf-8')
+      idcl_initializer = Path('Plugins/idclExecutor/scripts/sql/init.postgres.sh').read_text(encoding='utf-8')
+      snmp_runner_migration = Path('Plugins/snmpWatcher/scripts/sql/20260821_add_snmp_runner_config.postgres.sql').read_text(encoding='utf-8')
+      for marker in (
+          "api.promote_due_snmp_escalations(bigint,bigint)",
+          "api.claim_due_snmp_notifications(bigint,bigint,bigint)",
+          "to_regprocedure",
+      ):
+          if marker not in snmp_initializer:
+              raise SystemExit(f'SNMP 初始化必须验证关键函数存在：{marker}')
+      for marker in (
+          "api.delete_idcl_audit_older_than(bigint)",
+          "api.delete_idcl_run_stats_older_than(bigint)",
+          "api.delete_idcl_notifications_older_than(bigint)",
+          "to_regprocedure",
+      ):
+          if marker not in idcl_initializer:
+              raise SystemExit(f'IDCL 初始化必须验证关键函数存在：{marker}')
+      snmp_authority = Path('Plugins/snmpWatcher/src/authority.rs').read_text(encoding='utf-8')
+      snmp_config = Path('Plugins/snmpWatcher/config/executor.json.template').read_text(encoding='utf-8')
+      rdaemon_snmp = Path('RDaemon/src/service/snmp.rs').read_text(encoding='utf-8')
+      assets_service = Path('RDaemon/src/service/assets.rs').read_text(encoding='utf-8')
+      rdaemon_snmp_alerter = Path('RDaemon/src/service/snmp_alerter.rs').read_text(encoding='utf-8')
+      rdaemon_snmp_action = Path('RDaemon/src/service/snmp_action_dispatch.rs').read_text(encoding='utf-8')
+      rdaemon_snmp_executor = Path('RDaemon/src/plugin/snmp_executor.rs').read_text(encoding='utf-8')
+      alerts_repository = Path('RDaemon/src/repository/alerts.rs').read_text(encoding='utf-8')
+      rdaemon_snmp_module = Path('RDaemon/src/modules/snmp.rs').read_text(encoding='utf-8')
+      snmp_service_rdaemon = Path('.gitlab/systemd/adms-rdaemon.service.template').read_text(encoding='utf-8')
+      nginx = Path('.gitlab/webserver/adms-nginx.conf.template').read_text(encoding='utf-8')
+      apache_tls = Path('.gitlab/webserver/adms-apache-tls.conf.template').read_text(encoding='utf-8')
+      identity_executor = Path('Plugins/identityExecutor/src/main.rs').read_text(encoding='utf-8')
+      auth_client = Path('RDaemon/src/plugin/identity_executor.rs').read_text(encoding='utf-8')
+      auth_smoke = Path('.gitlab/scripts/jwe-smoke.mjs').read_text(encoding='utf-8')
+      ci_helper = Path('.gitlab/scripts/ci.py').read_text(encoding='utf-8')
+      chunk_recovery = Path('Web/src/lib/chunk-recovery.ts').read_text(encoding='utf-8')
+      web_main = Path('Web/src/main.tsx').read_text(encoding='utf-8')
+      root_error = Path('Web/src/routes/-components/root-error.tsx').read_text(encoding='utf-8')
+      for template_name, template in (
+          ('nginx', nginx),
+          ('apache-tls', apache_tls),
+      ):
+          for marker in ('Cache-Control', '31536000', 'immutable'):
+              if marker not in template:
+                  raise SystemExit(f'静态资源缓存合同缺失：{template_name} {marker}')
+      if 'location /web-static/' not in nginx or 'try_files $uri =404' not in nginx:
+          raise SystemExit('Nginx 缺少 assets 真实 404 终止规则')
+      if 'REQUEST_URI} ^/web-static/' not in apache_tls or 'R=404' not in apache_tls:
+          raise SystemExit('Apache 缺少 assets 真实 404 终止规则')
+      manual_proxy = Path('scripts/nginx/adms-v1.conf.template').read_text(encoding='utf-8')
+      for name, template in (('nginx', nginx), ('手工 nginx', manual_proxy)):
+          listeners = re.findall(r'^\s*listen\s+([^;]+);', template, re.M)
+          if not listeners or any(not re.fullmatch(r'(?:\[::\]:)?443\s+ssl(?:\s+\w+)*', listener) for listener in listeners):
+              raise SystemExit(f'{name} 只允许 443 TLS 监听')
+      if re.findall(r'<VirtualHost\s+([^>]+)>', apache_tls) != ['*:443'] or 'SSLEngine on' not in apache_tls:
+          raise SystemExit('Apache 只允许 443 TLS 虚拟主机')
+      for marker in ('adms_web_verify_static_assets', '__adms_missing_probe__', 'no-cache', 'immutable'):
+          if marker not in webserver:
+              raise SystemExit(f'部署后静态资源校验缺少：{marker}')
+      for marker in ('recoverFromChunkLoadError', 'RECOVERY_COOLDOWN_MS', 'vite:preloadError'):
+          if marker not in chunk_recovery:
+              raise SystemExit(f'前端 chunk 自愈缺少：{marker}')
+      for marker in ('/oid-libraries/parse', 'Multipart', 'parse_oid_library'):
+          if marker not in rdaemon_snmp_module:
+              raise SystemExit(f'SNMP OID 解析路由缺少：{marker}')
+      for marker in ('metadata_json', 'metadata_version', 'source_format', 'source_fingerprint', 'warnings_json'):
+          if marker not in snmp_schema or marker not in snmp_api or marker not in snmp_oid_domain:
+              raise SystemExit(f'SNMP OID 元数据合同缺少：{marker}')
+      if '20261101_snmp_oid_metadata.postgres.sql' not in snmp_migrations:
+          raise SystemExit('SNMP OID 元数据迁移未登记在插件 MIGRATIONS.md')
+      for marker in ('oid_library_encrypted_or_binary', 'MAX_FILE_BYTES', 'MAX_ENTRIES'):
+          if marker not in snmp_oid_import:
+              raise SystemExit(f'SNMP OID 导入限制缺少：{marker}')
+      if 'monitoring-summary' in snmp_monitoring_page or '运行状态' in snmp_monitoring_page:
+          raise SystemExit('设备监控配置页不得再次渲染运行状态区域')
+      if 'recoverFromChunkLoadError(error)' not in root_error or 'registerVitePreloadRecovery()' not in web_main:
+          raise SystemExit('前端 chunk 自愈未接入 React 路由错误页和 Vite preloadError')
+      iam_repository = Path('RDaemon/src/repository/iam.rs').read_text(encoding='utf-8')
+      auth_schema = Path('Plugins/identityExecutor/scripts/sql/schema.postgres.sql').read_text(encoding='utf-8')
+      auth_api = Path('Plugins/identityExecutor/scripts/sql/api.postgres.sql').read_text(encoding='utf-8')
+      auth_initializer = Path('Plugins/identityExecutor/scripts/sql/init.postgres.sh').read_text(encoding='utf-8')
+      # FIX-02：catalog 是访问边界的单一事实源，登记与注册路由必须一一对应。
+      # 任何未记录的悬空登记、以及已移除的模块状态端点残留，都让 verify:ci 失败。
+      rdaemon_api_catalog = Path('RDaemon/src/security/api_catalog.rs').read_text(encoding='utf-8')
+      rdaemon_http_router = Path('RDaemon/src/http/mod.rs').read_text(encoding='utf-8')
+      rdaemon_user_center_module = Path('RDaemon/src/modules/user_center.rs').read_text(encoding='utf-8')
+      iam_catalog_seed = Path('scripts/sql/seed.iam-catalog.postgres.sql').read_text(encoding='utf-8')
+      # UPG-01 起 `routes()` 接收头像 body limit，故按「挂载前缀」匹配而非精确字面量。
+      if re.search(
+          r'\.nest\(\s*"/user-center",\s*modules::user_center::routes\(', rdaemon_http_router
+      ) is None:
+          raise SystemExit('FIX-02：用户中心路由必须先挂载到 /user-center')
+      for path_marker, route_marker in (
+          ('"/api/v1/user-center/info"', '"/info"'),
+          ('"/api/v1/user-center/change-password"', '"/change-password"'),
+      ):
+          if path_marker not in rdaemon_api_catalog:
+              raise SystemExit(f'FIX-02：用户中心端点未登记 catalog {path_marker}')
+          if route_marker not in rdaemon_user_center_module:
+              raise SystemExit(f'FIX-02：用户中心端点没有 handler 路由 {route_marker}')
+      for removed_marker in (
+          '/api/v1/auth/status',
+          '/api/v1/plugins',
+          '/api/v1/security/status',
+          '/api/v1/usage/status',
+          '/api/v1/my-assets/status',
+          '/api/v1/my-assets/nodes/{id}/action',
+          '/api/v1/remote/status',
+          '/api/v1/snmp/status',
+      ):
+          if removed_marker in rdaemon_api_catalog or removed_marker in iam_catalog_seed:
+              raise SystemExit(f'FIX-02：catalog 或 seed 仍登记没有 handler 的模块状态端点 {removed_marker}')
+      # FIX-03：op_token 契约必须三方一致 —— catalog 标记、服务层真实消费、seed 描述文案。
+      # 任何一处漂移都会让"需要二次授权"的承诺与实现不符。
+      #
+      # 口径与 RDaemon/src/service/iam.rs 的
+      # `manual_catalog_seed_matches_runtime_and_frontend_catalogs` 一致：
+      # `iam_api_catalog` 只对 **Permission** 级端点有意义，Public/Authenticated 端点
+      # 不参与 API grant，因此不得登记进 seed，也不参与本项比对。
+      catalog_op_token: dict[str, bool] = {}
+      catalog_permission: set[str] = set()
+      for block in re.findall(r'endpoint!\(((?:"(?:\\.|[^"\\])*"|[^)])*)\)', rdaemon_api_catalog, re.S):
+          method = re.search(r'"(GET|POST|PUT|PATCH|DELETE)"', block)
+          path = re.search(r'"(/api/v1[^"]*)"', block)
+          if method and path:
+              code = f'{method.group(1)}:{path.group(1)}'
+              if 'ApiAccess::Permission' in block:
+                  catalog_permission.add(code)
+                  catalog_op_token[code] = bool(re.search(r'\bop_token\b', block))
+      seed_op_token: dict[str, bool] = {}
+      for code, description in re.findall(
+          r"\('((?:GET|POST|PUT|PATCH|DELETE):/api/v1[^']*)',\s*'[^']*',\s*'[^']*',\s*'[A-Z]+',\s*'[^']*',\s*'([^']*)'",
+          iam_catalog_seed,
+      ):
+          seed_op_token[code] = 'op-token' in description
+      # 双向：Permission 端点必须逐一登记 seed，且 op_token 口径一致；seed 不得含其它级别端点。
+      op_token_drift = sorted(
+          code
+          for code in catalog_permission
+          if code not in seed_op_token or catalog_op_token[code] != seed_op_token[code]
+      )
+      unknown_in_seed = sorted(code for code in seed_op_token if code not in catalog_permission)
+      if op_token_drift or unknown_in_seed:
+          raise SystemExit(
+              'FIX-03：catalog 与 seed 的 op_token 契约不一致：'
+              f'漂移={op_token_drift} 非 Permission 或未登记={unknown_in_seed}'
+          )
+      # 服务层必须真实消费这些 scope；只把标记写进目录而不消费即为回归。
+      scope_path = Path('RDaemon/src/security/op_token_scope.rs')
+      op_token_scope_module = scope_path.read_text(encoding='utf-8')
+      for scope_const in (
+          'SNMP_CONFIG_WRITE',
+          'ASSETS_DEVICE_MONITORING_UPDATE',
+          'SYSTEM_SETTINGS_WRITE',
+          'STORAGE_CONFIG_WRITE',
+      ):
+          if scope_const not in op_token_scope_module:
+              raise SystemExit(f'FIX-03：op-token scope 常量缺失 {scope_const}')
+      for consumed_scope in (
+          'op_token_scope::SNMP_CONFIG_WRITE',
+          'op_token_scope::ASSETS_DEVICE_MONITORING_UPDATE',
+          'op_token_scope::SYSTEM_SETTINGS_WRITE',
+          'op_token_scope::STORAGE_CONFIG_WRITE',
+      ):
+          consumers = sum(
+              path.read_text(encoding='utf-8').count(consumed_scope)
+              for path in (
+                  Path('RDaemon/src/service/snmp.rs'),
+                  Path('RDaemon/src/service/system.rs'),
+                  Path('RDaemon/src/modules/snmp.rs'),
+                  Path('RDaemon/src/modules/storage.rs'),
+                  Path('RDaemon/src/modules/system.rs'),
+              )
+          )
+          if consumers == 0:
+              raise SystemExit(f'FIX-03：没有任何服务层消费 {consumed_scope}')
+      if 'SNMP_CONFIG_WRITE' not in re.search(
+          r'fn supports_silent_authorization_scope.*?\n\}', op_token_scope_module, re.S
+      ).group(0):
+          raise SystemExit('FIX-03：新 scope 必须登记到静默授权白名单')
+      # FIX-08：迁移适用状态必须有单一事实源。init.postgres.sh 的执行 glob 是
+      # `[0-9]*.postgres.sql`，其余日期化脚本**刻意不执行**；任何未登记的日期化脚本
+      # 都会让维护者无法判断它是否应当生效。
+      migrations_manifest = Path('scripts/sql/MIGRATIONS.md').read_text(encoding='utf-8')
+      sql_dir = Path('scripts/sql')
+      dated = sorted(p.name for p in sql_dir.glob('[0-9]*.sql'))
+      unlisted = [name for name in dated if f'`{name}`' not in migrations_manifest]
+      if unlisted:
+          raise SystemExit(f'FIX-08：日期化迁移未登记进 MIGRATIONS.md：{unlisted}')
+      # 清单标记的「命中 glob」必须与实际文件名一致；两者不得各自漂移。
+      manifest_glob_marks = re.findall(
+          r'^\| `([^`]+)` \| \*{0,2}(是|否)\*{0,2} \|', migrations_manifest, re.M
+      )
+      if len(manifest_glob_marks) != len(dated):
+          raise SystemExit(
+              'FIX-08：MIGRATIONS.md 的清单行数与 scripts/sql 下日期化脚本数不一致：'
+              f'{len(manifest_glob_marks)} != {len(dated)}'
+          )
+      for name, marked in manifest_glob_marks:
+          if name not in dated:
+              raise SystemExit(f'FIX-08：MIGRATIONS.md 登记了不存在的脚本 {name}')
+          actual = '是' if name.endswith('.postgres.sql') else '否'
+          if marked != actual:
+              raise SystemExit(
+                  f'FIX-08：{name} 的「命中 glob」标记为 {marked}，实际应为 {actual}'
+              )
+      # 执行 glob 的唯一性：被标记为「是」的文件必须恰好是 init.postgres.sh 的 glob 结果，
+      # 且非 `.postgres.sql` 的文件绝不能被改名成会被执行的形式。
+      executed = [name for name, marked in manifest_glob_marks if marked == '是']
+      if executed != [name for name in dated if name.endswith('.postgres.sql')]:
+          raise SystemExit('FIX-08：MIGRATIONS.md 的「命中 glob」标记与文件名后缀不一致')
+      # FIX-10：systemd 模板集合必须与 deploy.sh 的 UNITS 数组逐项一致。
+      # 二者漂移会导致「模板存在但从不安装」或「部署引用不存在的模板」，且此前只在
+      # .gitlab/README.md 里靠人工维护数字，没有任何断言。
+      deploy_script = Path('.gitlab/scripts/deploy.sh').read_text(encoding='utf-8')
+      units_match = re.search(r'readonly -a UNITS=\((.*?)\)', deploy_script, re.S)
+      if units_match is None:
+          raise SystemExit('FIX-10：未能从 deploy.sh 解析 UNITS 数组')
+      units = {u.strip().strip('\'"') for u in units_match.group(1).split() if u.strip()}
+      # 模板文件形如 adms-<name>.service.template，UNITS 项形如 adms-<name>.service。
+      templates = {
+          path.name[: -len('.template')]
+          for path in Path('.gitlab/systemd').glob('*.template')
+          if not path.name.endswith('@.service.template')
+      }
+      for instance in Path('.gitlab/systemd').glob('*@.service.template'):
+          name = instance.name.removesuffix('@.service.template')
+          if name + '.socket' not in units or instance.name.removesuffix('.template') not in deploy_script:
+              raise SystemExit('实例模板缺少 socket 激活或安装步骤：' + name)
+      if not templates:
+          raise SystemExit('FIX-10：.gitlab/systemd 下没有任何服务模板')
+      only_template = sorted(templates - units)
+      only_units = sorted(units - templates)
+      if only_template or only_units:
+          raise SystemExit(
+              'FIX-10：systemd 模板与 deploy.sh UNITS 不一致：'
+              f'仅模板={only_template} 仅 UNITS={only_units}'
+          )
+      # FIX-10 补强：unit 的 ExecStart 目标必须真的存在。
+      # 上面只校验了「模板 ↔ UNITS 名单」，若某 unit 的 ExecStart 指向一个从不安装的路径，
+      # 服务会在部署后启动失败（且 merge 前毫无征兆）。两种合法来源：
+      #   (a) 由 deploy.sh 安装到 Release —— 断言**精确路径** `$RELEASE_ASSEMBLY_DIR/<target>`
+      #       出现（不用 basename，避免"注释里提过"就算通过）；
+      #   (b) 仓库内跟踪的可执行脚本 —— 例如 *_runner（由 build.sh 复制进 staging）。
+      uninstalled_targets = []
+      for template_path in sorted(Path('.gitlab/systemd').glob('*.service.template')):
+          for exec_line in re.findall(
+              r'^Exec(?:Start|Stop|Reload)=__DEPLOY_ROOT__/current/(\S+)',
+              template_path.read_text(encoding='utf-8'),
+              re.M,
+          ):
+              target_rel = exec_line
+              installed_by_deploy = f'$RELEASE_ASSEMBLY_DIR/{target_rel}' in deploy_script
+              tracked_in_repo = Path(target_rel).is_file()
+              if not installed_by_deploy and not tracked_in_repo:
+                  uninstalled_targets.append(f'{template_path.name} -> {target_rel}')
+      if uninstalled_targets:
+          raise SystemExit(
+              'FIX-10：以下 unit 的 ExecStart 目标既不由 deploy.sh 安装、也不存在于仓库：'
+              f'{uninstalled_targets}'
+          )
+      if not Path('Plugins/baseConnection/bin/base-connection-runner').is_file():
+          raise SystemExit('FIX-10：Base-Connection runner 必须作为跟踪文件存在于 Plugins/bin')
+      if not Path('Plugins/snmpWatcher/bin/snmp-watcher-runner').is_file():
+          raise SystemExit('FIX-10：SNMP-Watcher runner 必须作为跟踪文件存在于 Plugins/bin')
+      # unit 模板中的每个占位符都必须由 deploy.sh 的 render_unit 替换。
+      # 遗漏替换会让字面量 `__X__` 进入已安装的 unit，systemd 会拒绝或产生错误路径。
+      unit_placeholders = set()
+      for unit_template in Path('.gitlab/systemd').glob('*.service.template'):
+          unit_placeholders |= set(
+              re.findall(r'__[A-Z0-9_]+__', unit_template.read_text(encoding='utf-8'))
+          )
+      if not unit_placeholders:
+          raise SystemExit('未发现任何 unit 占位符，占位符一致性断言已失去意义')
+      deploy_substitutions = set(re.findall(r'-e "s\|\s*(__[A-Z0-9_]+__)\|', deploy_script))
+      unsubstituted_placeholders = sorted(unit_placeholders - deploy_substitutions)
+      if unsubstituted_placeholders:
+          raise SystemExit(
+              f'unit 模板占位符缺少 deploy.sh 替换：{unsubstituted_placeholders}'
+          )
+      # React 不需要部署方提供浏览器 API 地址。环境声明和受控配置都必须有实际消费点。
+      web = Path('Web')
+      dev_env, prod_env = web / '.env.development', web / '.env.production'
+      def env_keys(path):
+          return set(re.findall(r'^([A-Z][A-Z0-9_]*)=', path.read_text(encoding='utf-8'), re.M))
+      declarations = (web / 'src/vite-env.d.ts').read_text(encoding='utf-8')
+      required = set(re.findall(r'readonly (VITE_[A-Z0-9_]+):', declarations))
+      configured = env_keys(dev_env) | env_keys(prod_env)
+      consumers = [web / 'vite.config.ts', *(p for p in (web / 'src').rglob('*')
+          if p.suffix in {'.tsx', '.ts', '.js', '.mjs'} and not p.name.endswith('.d.ts'))]
+      consumed = set().union(*(set(re.findall(r'\benv\.([A-Z][A-Z0-9_]+)', p.read_text(encoding='utf-8')))
+          for p in consumers))
+      if missing := (required | configured) - consumed:
+          raise SystemExit(f'FIX-22：前端配置没有实际消费点：{sorted(missing)}')
+      # FIX-36 + FIX-22：已移除功能（周期性 DOM 快照比对）的死配置不得回归。
+      # 扫描范围是**受版本控制的** Web 配置与 env 文件；出现即失败。
+      # 注意（v0.61 核实）：`scripts/config/` 整个目录被 .gitignore 忽略、**未纳入版本控制**，
+      # 其中的 `config_loader.py` 是本地开发工具——若开发者运行它（`remote-dev-manager.ps1:45`
+      # 会调用），它会把死字段/死 env 重新写回**受控**的 `Web/src/config/*.ts` 与 `Web/.env.*`。
+      # 本断言因此只能事后拦截"已提交的回归"，不能阻止本地重跑；故这里仍会顺带扫描
+      # `scripts/**/*.py`（若将来该目录被纳入版本控制，则自动获得覆盖）。
+      dead_config_tokens = ('domSnapshotIntervalMs', 'VITE_DOM_SNAPSHOT_INTERVAL_MS')
+      dead_config_sources = (
+          list(Path('Web/src').rglob('*.ts'))
+          + list(Path('Web/src').rglob('*.tsx'))
+          + list(Path('scripts').rglob('*.py'))
+          + [Path('Web/.env.development'), Path('Web/.env.production')]
+      )
+      for dead_config_source in dead_config_sources:
+          if not dead_config_source.is_file():
+              continue
+          comment_marker = '#' if dead_config_source.suffix in {'.py', '.development', '.production'} else '//'
+          for line_number, raw_line in enumerate(
+              dead_config_source.read_text(encoding='utf-8').splitlines(), 1
+          ):
+              code_part = raw_line.split(comment_marker, 1)[0]
+              for token in dead_config_tokens:
+                  if token in code_part:
+                      raise SystemExit(
+                          f'FIX-36：已移除功能的死配置回归：'
+                          f'{dead_config_source}:{line_number} => {raw_line.strip()}'
+                      )
+      # 规则 18：`baseConnection.backlog` 曾被解析却从未驱动行为（runner 回退硬编码 64）。
+      # 下面三条把它钉在"真实生效"的状态：unit 下发、deploy 渲染、且做了范围校验。
+      base_connection_unit = Path(
+          '.gitlab/systemd/adms-base-connection.service.template'
+      ).read_text(encoding='utf-8')
+      if 'Environment=BASE_CONNECTION_GUACD_BACKLOG=__BASE_CONNECTION_GUACD_BACKLOG__' not in (
+          base_connection_unit
+      ):
+          raise SystemExit('baseConnection.backlog 必须渲染为 unit 环境变量后才生效')
+      if 'config_nested_scalar plugins baseConnection backlog' not in deploy_script:
+          raise SystemExit('deploy.sh 必须从 conf.yml 读取 plugins.baseConnection.backlog')
+      if 'config_nested_scalar()' not in Path('.gitlab/scripts/lib.sh').read_text(encoding='utf-8'):
+          raise SystemExit('config_nested_scalar 必须由 lib.sh 提供（preflight 与 deploy 共用）')
+      if 'baseConnection.backlog 必须是 1..65535 的整数' not in deploy_script:
+          raise SystemExit('baseConnection.backlog 必须有范围校验（避免注入 unit 内容）')
+      # 开发服务器端口、代理目标仅用于开发。两种构建均不得下发密钥或覆盖同源 API。
+      development_only = {'VITE_APP_PORT', 'ADMS_DEV_UPSTREAM'}
+      if (env_keys(dev_env) - development_only != env_keys(prod_env) or
+              development_only & env_keys(prod_env)):
+          raise SystemExit('FIX-18：前端生产配置含开发专用项，或与开发公共配置不一致')
+      for env_file in (dev_env, prod_env):
+          for key in env_keys(env_file):
+              if re.search(r'SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|API[_-]?KEY|PRIVATE', key):
+                  raise SystemExit(f'前端配置含敏感变量名：{key}')
+      if '!Web/.env.development' not in Path('.gitignore').read_text(encoding='utf-8'):
+          raise SystemExit('FIX-18：.gitignore 必须显式放行 Web/.env.development')
+      if "export const API_BASE_URL = '/api/v1'" not in (web / 'src/lib/http.ts').read_text(encoding='utf-8'):
+          raise SystemExit('前端 API 必须固定通过同源控制面')
+      # 页面直达与菜单展示必须复用服务端返回的同一份路由树。
+      for path, required_calls in {
+          'routes/(main)/(app)/route.tsx': ('await ensureMenuLoaded()', 'requireRouteAccess(location.pathname, matches, routes)'),
+          'lib/route-access.ts': ('isPathAllowed(routes, pathname)',),
+          'hooks/use-menu.ts': ('getUserRoutes(signal)', 'toMenuGroups(data ?? [])'),
+      }.items():
+          text = (web / 'src' / path).read_text(encoding='utf-8')
+          if not all(marker in text for marker in required_calls):
+              raise SystemExit(f'FIX-15：页面与菜单不得绕过共享授权树：{path}')
+      asset_routes = Path('RDaemon/src/modules/assets.rs').read_text(encoding='utf-8')
+      for path, route, routes in (
+          ('/api/v1/my-assets/devices/test-connection', '"/devices/test-connection", post(device_test_connection)', asset_routes),
+          ('/api/v1/user-center/upload-avatar', '"/upload-avatar", axum::routing::post(upload_avatar)', rdaemon_user_center_module),
+      ):
+          if f'"{path}"' not in rdaemon_api_catalog or route not in routes:
+              raise SystemExit(f'对外端点缺少访问登记或路由注册 {path}')
+      if '"/nodes/{id}/action"' in asset_routes or '节点启动、停止和重启未开放' not in readme:
+          raise SystemExit('已移除的节点动作不得注册，README 必须说明其未开放')
+      # 部署锁必须覆盖所有改变测试目标的阶段和最终验收。
+      full_deploy = Path('.gitlab/ci/deploy.yml').read_text(encoding='utf-8')
+      if re.findall(r'^([a-z][\w:-]+):$', full_deploy, re.M) != ['deploy:full']:
+          raise SystemExit('重建、构建、激活和冒烟必须共享一个完整部署作业')
+      if 'resource_group: "adms-testing-target"' not in full_deploy or 'interruptible: false' not in full_deploy:
+          raise SystemExit('部署作业缺少独占资源组或禁止中断保护')
+      for phase in ('preflight', 'build-frontend', 'build-rdaemon', 'build-plugins', 'activate'):
+          if f'/usr/local/sbin/adms-deploy {phase} ' not in full_deploy:
+              raise SystemExit(f'完整部署缺少阶段 {phase}')
+      phases = ('build-frontend', 'build-rdaemon', 'build-plugins', 'preflight', 'activate')
+      positions = [full_deploy.index(f'/usr/local/sbin/adms-deploy {phase} ') for phase in phases]
+      if positions != sorted(positions) or preflight.index('run_section build_outputs') > preflight.index('run_section target_prepare'):
+          raise SystemExit('必须在测试机重置前完成所有构建和摘要验证')
+      migrations_dir = Path('scripts/sql')
+      for dated in migrations_dir.glob('[0-9]*.postgres.sql'):
+          if re.search(r'^\s*(?:BEGIN|START TRANSACTION|COMMIT|ROLLBACK)\s*;', dated.read_text(encoding='utf-8'), re.M | re.I):
+              raise SystemExit(f'{dated.name} 不得提前提交外层迁移事务')
+      if '.adms-deployment.env' in deploy:
+          raise SystemExit('deploy.sh 不得继续生成旧部署清单')
+      # Query 负责回补，原生 SSE 负责重连；页面卸载或身份撤销同时结束 SSE 与合并刷新。
+      live_source = (web / 'src/routes/(main)/(app)/alerts/live/route.tsx').read_text(encoding='utf-8')
+      for marker in ('refetchInterval:', 'queryFn: ({ signal })', 'limit: 100 }, signal', 'retry: false'):
+          if marker not in live_source:
+              raise SystemExit(f'FIX-21：告警刷新必须支持取消并受订阅控制：{marker}')
+      subscriber = (web / 'src/lib/live-alerts.ts').read_text(encoding='utf-8')
+      if 'return subscribeToLiveAlerts(' not in live_source or 'getSessionSignal()' not in live_source:
+          raise SystemExit('FIX-21：告警页面必须绑定会话并向 React 返回退订函数')
+      if re.search(r'\b(?:setTimeout|setInterval|EventSource)\s*\(', live_source) or 'setInterval(' in subscriber:
+          raise SystemExit('FIX-21：实时页不得另设后台轮询或重连')
+      for marker in ("addEventListener('abort', close", 'source.close()', 'clearTimeout(timer)', 'return close'):
+          if marker not in subscriber:
+              raise SystemExit(f'FIX-21：实时订阅未注册完整清理：{marker}')
+      # FIX-20：每个执行面都必须提供示例配置模板（工程规范第 16 条）。
+      # IdentityExecutor 曾是唯一缺失者：其配置只存在于 preflight 的渲染逻辑里，
+      # 运行时默认路径指向不存在的文件，且没有单一输入模板。
+      executor_templates = {
+          'Identity-Executor': 'Plugins/identityExecutor/config/executor.json.template',
+          'Notification-Executor': 'Plugins/notificationExecutor/config/executor.json.template',
+          'SNMP-Watcher': 'Plugins/snmpWatcher/config/executor.json.template',
+          'Storage-Executor': 'Plugins/storageExecutor/config/executor.json.template',
+      }
+      for executor, template_rel in executor_templates.items():
+          if not Path(template_rel).is_file():
+              raise SystemExit(f'FIX-20：{executor} 缺少配置模板 {template_rel}')
+      # IdentityExecutor 的渲染必须以该模板为唯一输入，避免与 preflight 两份定义漂移。
+      auth_template_rel = executor_templates['Identity-Executor']
+      if auth_template_rel not in preflight:
+          raise SystemExit('FIX-20：preflight 必须读取 IdentityExecutor 配置模板作为渲染输入')
+      auth_template = json.loads(Path(auth_template_rel).read_text(encoding='utf-8'))
+      for section, section_keys in (
+          ('server', ('socketPath', 'allowedUsers')),
+          ('security', ('hmacSecret', 'sessionDigestSecret')),
+          (
+              'authentication',
+              (
+                  'maxConcurrentPasswordChecks',
+                  'maxFailedAttempts',
+                  'failureWindowSeconds',
+                  'lockSeconds',
+                  'loginProofTtlSeconds',
+                  'cleanupRetentionSeconds',
+              ),
+          ),
+      ):
+          if section not in auth_template:
+              raise SystemExit(f'FIX-20：IdentityExecutor 模板缺少 {section} 段')
+          missing_keys = [key for key in section_keys if key not in auth_template[section]]
+          if missing_keys:
+              raise SystemExit(f'FIX-20：IdentityExecutor 模板 {section} 段缺少 {missing_keys}')
+      # 长度随挑战返回，登录之前不应再请求受保护的系统监控接口。
+      captcha_api = Path('Web/src/lib/api/captcha.ts').read_text(encoding='utf-8')
+      if 'challengeLength(result.length)' not in captcha_api or 'length: u8::try_from(captcha_config.length)' not in auth_service:
+          raise SystemExit('FIX-17：验证码必须使用签发该挑战时的实际配置长度')
+      for path in ('routes/(main)/auth/-components/login-form.tsx', 'routes/(main)/auth/-components/register-form.tsx'):
+          if '...captchaInputProps(' not in (Path('Web/src') / path).read_text(encoding='utf-8'):
+              raise SystemExit(f'FIX-17：验证码表单未使用当前挑战的长度：{path}')
+      # FIX-19：目标级 pollIntervalSeconds / timeoutMs / retryCount 必须被 worker 真实消费。
+      # RDaemon 的 worker 快照已下发这三个键（service/snmp.rs 的 worker_snapshot），
+      # 而此前 worker 的目标字段白名单不含它们——管理员在界面上设置的值解析即被丢弃。
+      snmp_worker_config_c = Path('Plugins/snmpWatcher/src/config/config.c').read_text(encoding='utf-8')
+      snmp_worker_struct = Path('Plugins/snmpWatcher/src/config/config.h').read_text(encoding='utf-8')
+      snmp_poll_c = Path('Plugins/snmpWatcher/src/snmp/snmp_poll.c').read_text(encoding='utf-8')
+      for target_field in ('pollIntervalSeconds', 'retryCount'):
+          if f'!strcmp(field, "{target_field}")' not in snmp_worker_config_c:
+              raise SystemExit(f'FIX-19：worker 目标字段白名单必须解析 {target_field}')
+      if snmp_worker_config_c.count('!strcmp(field, "timeoutMs")') < 2:
+          raise SystemExit('FIX-19：worker 必须同时支持 item 级与目标级 timeoutMs')
+      for struct_field in ('poll_interval_seconds', 'timeout_ms', 'retry_count'):
+          if struct_field not in snmp_worker_struct:
+              raise SystemExit(f'FIX-19：sw_target_t 缺少目标级字段 {struct_field}')
+      for consumer in ('sw_target_session_retries', 'target->poll_interval_seconds'):
+          if consumer not in snmp_poll_c:
+              raise SystemExit(f'FIX-19：调度层必须消费目标级参数（缺少 {consumer}）')
+      # 目标级必须能覆盖全局：retries 不得再无条件使用全局值。
+      if 'sw_snmp_open_session(target, sw_target_session_timeout(config, target), config->retries' in snmp_poll_c:
+          raise SystemExit('FIX-19：session 重试次数不得再无条件取全局 config->retries')
+      if 'readonly RELEASE_ASSEMBLY_DIR="$STAGE_DIR/${CI_COMMIT_SHA}-${CI_PIPELINE_ID}"' not in deploy:
+          raise SystemExit('Release 组装目录必须与 ActivationManifest 的提交和流水线名称一致')
+      if '--ref-name "${CI_COMMIT_REF_NAME:-main}" || return 1' not in deploy:
+          raise SystemExit('ActivationManifest seal 失败必须立即终止 Release 组装')
+      if 'eval ' in helper or 'bash -c' in helper or 'sh -c' in helper:
+          raise SystemExit('adms-activate 不得执行动态 shell 命令')
+      # FIX-14：webserver.sh 的渲染路径不得经 shell 拼接部署变量。
+      # 此前 `as_root bash -c "sed -e 's|__API_PREFIX__|$API_PREFIX|g' ..."` 把取值插入
+      # 双引号串交给 bash 解析；`as_root` 本身已直接 exec、不经 shell，故应改为直接调用。
+      web_server = Path('.gitlab/scripts/webserver.sh').read_text(encoding='utf-8')
+      for line_number, line in enumerate(web_server.splitlines(), 1):
+          stripped = line.strip()
+          if stripped.startswith('#'):
+              continue
+          if 'bash -c' in line or 'sh -c' in line:
+              raise SystemExit(
+                  f'FIX-14：webserver.sh:{line_number} 不得经 shell 拼接部署变量'
+              )
+      render = web_server.split('adms_web_render() {', 1)[1].split('\n}', 1)[0]
+      for value in ('API_PREFIX', 'ROOT'):
+          if f'require_absolute_path "${value}"' not in render:
+              raise SystemExit(f'FIX-14：共享渲染器必须校验 {value}')
+      for template in ('adms-apache-tls', 'adms-nginx'):
+          if f'adms_web_render "$CI_ROOT/webserver/{template}.conf.template"' not in web_server:
+              raise SystemExit(f'FIX-14：{template} 必须经过共享渲染器')
+      if 'ADMS_BACKEND_PORT 超出端口范围' not in web_server:
+          raise SystemExit('FIX-14：BACKEND_PORT 必须校验端口范围')
+      if 'ADMS_BACKEND_PORT 必须为十进制数字' not in web_server:
+          raise SystemExit('FIX-14：BACKEND_PORT 必须校验为十进制数字')
+      if 'purge-development)' not in helper or 'DEVELOPMENT_ROOT_ENTRIES' not in helper:
+          raise SystemExit('adms-activate 必须提供固定范围的开发环境清理动作')
+      if 'as_root rm -rf -- "$target"' not in script_library:
+          raise SystemExit('CI 目录清理必须通过受控 root 通道执行')
+      if 'set -Eeuo pipefail' not in script_library:
+          raise SystemExit('run_section 必须在隔离 shell 中恢复严格失败传播')
+      adapter = Path('.gitlab/scripts/adms-deploy-launcher').read_text(encoding='utf-8')
+      adapter_sudoers = Path('.gitlab/sudoers/adms-deploy').read_text(encoding='utf-8')
+      adapter_bootstrap = Path('.gitlab/scripts/install-deploy-adapter.sh').read_text(encoding='utf-8')
+      forbidden_markers = ('DOC' + 'LI', 'doc' + 'li', 'adms-' + 'doc' + 'li', 'run-' + 'doc' + 'li-phase', 'ADMS_' + 'DEPLOY_' + 'ID_TOKEN')
+      for forbidden in forbidden_markers:
+          for path in Path('.').rglob('*'):
+              if path.is_file() and not any(part in {'.git', 'node_modules', 'target', 'dist', '__pycache__'} for part in path.parts) and path.suffix not in {'.pyc'}:
+                  if forbidden.lower() in path.read_text(encoding='utf-8', errors='ignore').lower():
+                      raise SystemExit(f'仓库仍含已删除部署模块引用：{forbidden} -> {path}')
+      for phase in ('preflight', 'build-frontend', 'build-rdaemon', 'build-plugins', 'activate'):
+          if f'/usr/local/sbin/adms-deploy {phase}' not in adapter_sudoers:
+              raise SystemExit(f'sudoers 缺少固定 Bash adapter 阶段：{phase}')
+      if 'case "$phase" in' not in adapter or 'runuser -u "$operator"' not in adapter:
+          raise SystemExit('固定 Bash adapter 必须显式 allowlist 阶段并降权构建')
+      if 'sudo -n' not in adapter_bootstrap or 'scripts/install/adms-deploy-adapter.sh' not in adapter_bootstrap:
+          raise SystemExit('adapter bootstrap 必须通过免密 sudo 调用固定安装器')
+      if 'ALL=(ALL)' in adapter_sudoers or '/bin/bash' in adapter_sudoers or ' *' in adapter_sudoers:
+          raise SystemExit('固定 Bash adapter sudoers 不得使用宽权限或通配命令')
+      # FIX-05：Pipeline Input 必须真实驱动行为。写入器不得用常量覆盖任何输入；
+      # 非法组合必须在写入器内被显式拒绝（而不是静默改写）。
+      for override in (
+          "allow_same_commit=\"false\"",
+          "allow_same_commit='false'",
+          "allow_same_commit=false",
+      ):
+          if override in inputs_writer:
+              raise SystemExit('FIX-05：write-inputs.sh 不得用常量覆盖 allow_same_commit 输入')
+      if 'allow_same_commit' not in inputs_writer:
+          raise SystemExit('FIX-05：write-inputs.sh 必须继续接受 allow_same_commit 输入')
+      if 'RELEASE_ALLOW_SAME_COMMIT=%s' not in inputs_writer:
+          raise SystemExit('FIX-05：write-inputs.sh 必须把 allow_same_commit 原样写入消费侧变量')
+      if '"$RELEASE_ALLOW_SAME_COMMIT" == "false"' not in script_library:
+          raise SystemExit('FIX-05：消费侧必须复核部署模式下 allow_same_commit 必须为 false')
+      # FIX-06：自动发版必须与全量部署同样限定在 protected 默认分支。
+      def rules_body(text: str, name: str) -> str:
+          # 必须以行首锚定：否则会先命中其它规则块注释里对同名键的引用。
+          anchored = re.search(rf'(?m)^{re.escape(name)}\s*:', text)
+          if anchored is None:
+              raise SystemExit(f'FIX-06：{name} 未定义')
+          rest = text[anchored.end():]
+          following = re.search(r'(?m)^\S', rest)
+          return rest if following is None else rest[: following.start()]
+
+      for rules_name in ('.deploy_rules', '.release_rules'):
+          if '$CI_COMMIT_REF_PROTECTED == "true"' not in rules_body(pipeline, rules_name):
+              raise SystemExit(f'FIX-06：{rules_name} 必须要求 protected 默认分支')
+      # FIX-07：健康端口必须与 conf.yml 的 backend.server.port 做等值校验，
+      # 且该校验必须发生在破坏性动作之前。
+      if 'config_nested_scalar backend server port' not in preflight:
+          raise SystemExit('FIX-07：preflight 必须读取 conf.yml 的 backend.server.port 做一致性校验')
+      if '健康端口不一致' not in preflight:
+          raise SystemExit('FIX-07：preflight 必须在端口不一致时 fail-closed')
+      preflight_port_check = preflight.find('config_nested_scalar backend server port')
+      preflight_destructive = preflight.find('drain_gateway_before_reset')
+      if preflight_port_check < 0 or preflight_destructive < 0 or preflight_port_check > preflight_destructive:
+          raise SystemExit('FIX-07：端口一致性校验必须早于 drain_gateway_before_reset 等破坏性动作')
+      # FIX-04：上传/请求体上限必须由配置驱动，不得存在绕过配置的硬编码上限。
+      system_module = Path('RDaemon/src/modules/system.rs').read_text(encoding='utf-8')
+      http_module = Path('RDaemon/src/http/mod.rs').read_text(encoding='utf-8')
+      state_module = Path('RDaemon/src/state.rs').read_text(encoding='utf-8')
+      state_config = Path('RDaemon/src/config.rs').read_text(encoding='utf-8')
+      if re.search(r'const\s+\w*LOGO\w*BODY_LIMIT\w*\s*:', system_module):
+          raise SystemExit('FIX-04：logo 上传上限不得使用私有硬编码常量')
+      if 'pub fn routes(logo_max_bytes: usize)' not in system_module:
+          raise SystemExit('FIX-04：system 路由必须接收配置化的 logo 上限')
+      if 'DefaultBodyLimit::max(logo_max_bytes)' not in system_module:
+          raise SystemExit('FIX-04：logo 路由必须以配置值作为 multipart body limit')
+      if 'modules::system::routes(logo_body_limit)' not in http_module:
+          raise SystemExit('FIX-04：api_router 必须把配置中的 logo 上限传给 system 路由')
+      if 'uploads.logo.max_bytes' not in http_module:
+          raise SystemExit('FIX-04：logo 上限必须取自 backend.uploads.logo.maxBytes')
+      if 'logo.max_bytes > http.upload_body_limit_bytes' not in state_module:
+          raise SystemExit('FIX-04：启动时必须校验 logo 上限不超过 uploadBodyLimitBytes')
+      if 'upload_body_limit_bytes' not in state_config:
+          raise SystemExit('FIX-04：uploadBodyLimitBytes 必须仍可配置（配置项未驱动行为时应删除而非保留）')
+      if 'sudo -n' in after_job:
+          raise SystemExit('after_script 不得绕过 固定 Bash adapter 读取特权诊断')
+      for initializer in (
+          Path('scripts/sql/init.postgres.sh'),
+          Path('Plugins/storageExecutor/scripts/sql/init.postgres.sh'),
+          Path('Plugins/snmpWatcher/scripts/sql/init.postgres.sh'),
+          Path('Plugins/identityExecutor/scripts/sql/init.postgres.sh'),
+      ):
+          initializer_text = initializer.read_text(encoding='utf-8')
+          if 'sudo ' in initializer_text or 'runuser -u postgres -- psql' not in initializer_text:
+              raise SystemExit(f'数据库初始化脚本必须复用受控 root 上下文：{initializer}')
+      database_contracts = (
+          ('device_manage', 'device_manage_owner', 'AuroraDVM_User', Path('scripts/sql/init.postgres.sh')),
+          ('adms_storage', 'adms_storage_owner', 'adms_storage_app', Path('Plugins/storageExecutor/scripts/sql/init.postgres.sh')),
+          ('adms_snmp', 'adms_snmp_owner', 'adms_snmp_app', Path('Plugins/snmpWatcher/scripts/sql/init.postgres.sh')),
+      )
+      for database, owner, app_role, initializer in database_contracts:
+          content = initializer.read_text(encoding='utf-8')
+          required = (
+              f'DB_OWNER="{owner}"',
+              'NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT',
+              'LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT',
+              'NOREPLICATION NOBYPASSRLS',
+              'clear_role_memberships',
+              r'CREATE DATABASE \"$DB_NAME\" OWNER \"$DB_OWNER\"',
+              'REVOKE ALL ON DATABASE',
+              'REVOKE ALL ON SCHEMA public',
+              'REVOKE ALL ON SCHEMA api, data, audit FROM PUBLIC',
+              'REVOKE CREATE ON SCHEMA api, data, audit',
+              'search_path = api, data, audit, pg_catalog',
+              'REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA api, data, audit FROM PUBLIC',
+              'REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC',
+              'ADMS_',
+              'stat -c',
+              '0600',
+          )
+          for marker in required:
+              if marker not in content:
+                  raise SystemExit(f'{database} 初始化器缺少数据库权限合同：{marker}')
+          if r'OWNER \"$DB_USER\"' in content or 'GRANT USAGE, CREATE ON SCHEMA' in content:
+              raise SystemExit(f'{database} 运行角色不得拥有数据库或 schema CREATE 权限')
+          if '-f "$COMMON_CONTRACT" -f "$API_CONTRACT"' not in content:
+              raise SystemExit(f'{database} 公共合同与专用 API 必须在同一 owner 事务加载')
+          if owner == app_role:
+              raise SystemExit(f'{database} owner 与 app role 不得相同')
+      database_api_contracts = (
+          Path('scripts/sql/api.postgres.sql'),
+          Path('Plugins/identityExecutor/scripts/sql/api.postgres.sql'),
+          Path('Plugins/storageExecutor/scripts/sql/api.postgres.sql'),
+          Path('Plugins/snmpWatcher/scripts/sql/api.postgres.sql'),
+      )
+      common_database_contract = Path(
+          'scripts/sql/common/database-api-contracts.postgres.sql'
+      )
+      common_database_contract_text = common_database_contract.read_text(encoding='utf-8')
+      event_contract = Path('RDaemon/src/event_contract.rs')
+      event_contract_text = event_contract.read_text(encoding='utf-8')
+      for marker in (
+          'pub const EVENT_SCHEMA_VERSION: u16 = 1;',
+          'pub struct EventEnvelope',
+          'pub struct TraceContext',
+          'pub struct OutboxEvent',
+          'pub struct OutboxEventRecord',
+          'impl TryFrom<OutboxEventRecord> for OutboxEvent',
+          'UnsupportedSchemaVersion',
+          'contains_sensitive_key',
+          '#[serde(deny_unknown_fields)]',
+      ):
+          if marker not in event_contract_text:
+              raise SystemExit(f'D3-1 统一事件信封缺少合同：{marker}')
+      for marker in (
+          'CONSTRAINT chk_outbox_trace_context',
+          'CONSTRAINT chk_outbox_delivery_state',
+          'CONSTRAINT chk_outbox_time_order',
+          'CREATE OR REPLACE FUNCTION audit.is_valid_tracestate',
+          "p_value ~ '^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$'",
+          'AND substring(p_value FROM 4 FOR 32)',
+          'AND substring(p_value FROM 37 FOR 16)',
+      ):
+          if marker not in common_database_contract_text:
+              raise SystemExit(f'D3-1 四库事件表缺少严格合同：{marker}')
+      for marker in (
+          'AND p_max_bytes IS NOT NULL',
+          'AND p_max_items IS NOT NULL',
+          'AND p_max_bytes BETWEEN 1 AND 1048576',
+          'OR p_schema_version IS NULL OR p_schema_version NOT BETWEEN 1 AND 32767',
+          'OR p_now_ms IS NULL OR p_now_ms < 0',
+          'OR p_lease_until_ms IS NULL OR p_lease_until_ms <= p_now_ms',
+          'OR p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 1000',
+          'OR p_published_at_ms IS NULL OR p_published_at_ms < 0',
+          'OR p_received_at_ms IS NULL OR p_received_at_ms < 0',
+      ):
+          if marker not in common_database_contract_text:
+              raise SystemExit(f'公共数据库合同必须对必填边界参数 fail-closed：{marker}')
+      sql_contracts = (
+          common_database_contract,
+          *database_api_contracts,
+          Path('scripts/sql/schema.postgres.sql'),
+          Path('Plugins/identityExecutor/scripts/sql/schema.postgres.sql'),
+          Path('Plugins/storageExecutor/scripts/sql/schema.postgres.sql'),
+          Path('Plugins/snmpWatcher/scripts/sql/schema.postgres.sql'),
+      )
+      for contract in sql_contracts:
+          content = contract.read_text(encoding='utf-8')
+          executable_sql = re.sub(r'/\*.*?\*/', '', content, flags=re.DOTALL)
+          executable_sql = re.sub(r'--[^\n]*', '', executable_sql)
+          if re.search(r'\b(?:dblink|postgres_fdw|CREATE\s+FOREIGN\s+TABLE|CREATE\s+SERVER)\b', executable_sql, re.IGNORECASE):
+              raise SystemExit(f'数据库合同不得引入 FDW 或 dblink：{contract}')
+          if re.search(
+              r'\b(?:device_manage|adms_auth|adms_storage|adms_snmp)\s*\.\s*[A-Za-z_]',
+              executable_sql,
+              re.IGNORECASE,
+          ):
+              raise SystemExit(f'数据库合同不得使用跨库对象名：{contract}')
+          if re.search(r'GRANT\s+EXECUTE\b[^;]*\bTO\s+PUBLIC\b', executable_sql, re.IGNORECASE | re.DOTALL):
+              raise SystemExit(f'数据库合同不得向 PUBLIC 授予函数执行权：{contract}')
+          if re.search(r'FOR\s+UPDATE\s+SKIP\s+LOCKED\s+LIMIT\b', executable_sql, re.IGNORECASE):
+              raise SystemExit(f'SKIP LOCKED 队列必须在 LIMIT 后声明行锁：{contract}')
+      for contract in (common_database_contract, *database_api_contracts):
+          content = contract.read_text(encoding='utf-8')
+          if 'REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA' not in content:
+              raise SystemExit(f'数据库接口合同必须撤销 PUBLIC 函数执行权：{contract}')
+          function_blocks = re.split(r'(?=CREATE\s+OR\s+REPLACE\s+FUNCTION\s+)', content, flags=re.IGNORECASE)
+          for block in function_blocks:
+              if not re.match(r'CREATE\s+OR\s+REPLACE\s+FUNCTION\s+', block, re.IGNORECASE):
+                  continue
+              function_name = re.match(
+                  r'CREATE\s+OR\s+REPLACE\s+FUNCTION\s+([^\s(]+)', block, re.IGNORECASE
+              ).group(1)
+              if 'SECURITY DEFINER' not in block.upper():
+                  continue
+              if not re.search(
+                  r'SET\s+search_path\s*=\s*pg_catalog(?:\s*,\s*(?:data|audit)){0,2}',
+                  block,
+                  re.IGNORECASE,
+              ):
+                  raise SystemExit(f'SECURITY DEFINER 未固定安全 search_path：{contract}:{function_name}')
+              if re.search(r'\bEXECUTE\s+(?:format\s*\(|[^;]+\bUSING\b)', block, re.IGNORECASE):
+                  raise SystemExit(f'SECURITY DEFINER 不得执行动态 SQL：{contract}:{function_name}')
+      auth_actions = (
+          'health',
+          'prepare_credential',
+          'query_identity_directory',
+          'manage_shadow_session',
+          'authenticate_credentials',
+          'apply_client_rate_limit',
+          'issue_session',
+          'validate_session',
+          'resolve_identity_context',
+          'refresh_session',
+          'revoke_session',
+          'issue_ticket',
+          'consume_ticket',
+          'redeem_ticket_receipt',
+          'cleanup_expired',
+      )
+      if 'revoke_principal_sessions' in identity_executor + auth_client + auth_api:
+          raise SystemExit('已退役的按主体无条件撤销入口不得重新注册')
+      for action in auth_actions:
+          if f'"{action}"' not in identity_executor or f'"{action}"' not in auth_client:
+              raise SystemExit(f'IdentityExecutor versioned IPC 缺少动作：{action}')
+      for marker in (
+          'const PROTOCOL_VERSION: u16 = 1;',
+          'deny_unknown_fields',
+          'MAX_LINE_BYTES',
+          'MAX_CLOCK_SKEW_SECONDS',
+          'register_request_nonce',
+          'verify_slice(&supplied)',
+          'action_allowed_for_peer',
+          'allowed_peer_uids',
+          'acquire_owned().await',
+          'GATEWAY_USER => matches!(action, "health" | "consume_ticket")',
+          'let mut transaction = match app.pool.begin().await',
+          'SELECT identity.set_audit_context($1, $2, $3, $4)',
+          'response_contains_secret',
+          'session_digest_secret',
+          '"rawSessionToken": raw_session_token',
+          'fn is_session_digest',
+          'canonical_json_bytes',
+      ):
+          if marker not in identity_executor:
+              raise SystemExit(f'IdentityExecutor 安全 interface 缺少合同：{marker}')
+      for marker in ('webcrypto.subtle.deriveBits', 'webcrypto.subtle.encrypt', 'ECDH-ES', 'A256GCM'):
+          if marker not in auth_smoke:
+              raise SystemExit(f'JWE 探针必须在 Node 中生成真实 WebCrypto 信封：{marker}')
+      if 'fetch(' in auth_smoke:
+          raise SystemExit('JWE 探针必须复用部署 HTTPS 传输')
+      jwe_probe = ci_helper.split('def smoke_jwe()', 1)[1].split('\ndef ', 1)[0]
+      for marker in ('/api/v1/public/jwe-key', '/api/v1/auth/login', 'status != 401',
+                     'not media_type.startswith("application/json")', 'result.get("code") != 401',
+                     'invalid encrypted request', 'encrypted request was already used'):
+          if marker not in jwe_probe:
+              raise SystemExit(f'JWE 探针缺少公钥获取、HTTPS 投递或严格业务拒绝检查：{marker}')
+      if jwe_probe.count('web_probe_request(') != 2:
+          raise SystemExit('JWE 公钥读取与登录投递必须使用同一个受信 HTTPS 客户端')
+      for marker in ('smoke_identity_executor', 'identity_executor', '/healthz/ready'):
+          if marker not in ci_helper:
+              raise SystemExit(f'deploy:smoke 缺少 IdentityExecutor readiness 探针：{marker}')
+      if 'ci.py smoke identity-executor' not in deploy_jobs:
+          raise SystemExit('deploy:smoke 必须执行认证 readiness 探针')
+      for marker in ('pub async fn health', 'ServiceUnavailable', 'response_reason'):
+          if marker not in auth_client:
+              raise SystemExit(f'IdentityExecutor client 缺少错误分型合同：{marker}')
+      for table in (
+          'auth_credentials',
+          'auth_login_attempts',
+          'auth_login_proofs',
+          'auth_sessions',
+          'auth_shadow_sessions',
+          'auth_tickets',
+          'auth_request_nonce',
+          'auth_request_idempotency',
+      ):
+          if table not in auth_schema:
+              raise SystemExit(f'adms_auth 权威 schema 缺少表：{table}')
+      for marker in (
+          'CONSTRAINT uk_auth_credentials_normalized_username UNIQUE (normalized_username)',
+          'authz_version_snapshot BIGINT NOT NULL',
+          'session_id VARCHAR(43) PRIMARY KEY',
+          "status VARCHAR(16) NOT NULL CHECK (status IN ('PROCESSING', 'COMPLETED'))",
+          'response_json JSONB NULL',
+          'request_hash BYTEA NOT NULL CHECK (octet_length(request_hash) = 32)',
+          'request.request_hash = p_request_hash',
+          'credential.credential_version = proof.credential_version',
+          'p_credential_version <> p_expected_credential_version + 1',
+          'WHERE principal_id = p_principal_id\n  FOR UPDATE',
+          'credential_version = p_expected_credential_version',
+          'UPDATE auth.auth_login_proofs\n  SET revoked_at = p_now_ms',
+          'UPDATE auth.auth_sessions\n  SET revoked_at = p_now_ms',
+          'UPDATE auth.auth_tickets\n  SET revoked_at = p_now_ms',
+          'auth_audit.is_session_digest(p_session_id)',
+          'auth_audit.append_auth_event',
+          'auth_audit.append_outbox_event',
+          'REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA identity, auth, auth_audit FROM PUBLIC',
+      ):
+          if marker not in auth_schema + auth_api:
+              raise SystemExit(f'Auth 权威、fencing、审计或 Outbox 合同缺失：{marker}')
+      for marker in (
+          'pg_catalog.pg_advisory_xact_lock',
+          "pg_catalog.hashtextextended(pg_catalog.encode(p_key_hash, 'hex')",
+          'SELECT identity.get_login_lock($1, $2)',
+          'SELECT identity.clear_login_attempts(ARRAY[$1::bytea, $2::bytea])',
+      ):
+          if marker not in auth_api + identity_executor:
+              raise SystemExit(f'Auth 登录限流并发与成功清理合同缺失：{marker}')
+      for forbidden in (
+          'password_hash',
+          'uk_iam_users_username',
+          'uk_iam_users_normalized_username',
+      ):
+          if forbidden in main_schema:
+              raise SystemExit(f'D1-3 主库不得保留登录名或密码权威：{forbidden}')
+      for legacy_table in ('main_sessions', 'auth_login_attempts', 'connection_tokens'):
+          if re.search(
+              rf'CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:data\.)?{legacy_table}\b',
+              main_schema,
+              re.IGNORECASE,
+          ):
+              raise SystemExit(f'D1-3 主库不得保留认证状态表：{legacy_table}')
+      for legacy_function in (
+          'create_main_session',
+          'touch_main_session',
+          'delete_main_session',
+          'upsert_login_attempt',
+          'delete_login_attempt',
+          'create_connection_token',
+          'consume_connection_token',
+          'delete_expired_connection_tokens',
+      ):
+          if re.search(rf'CREATE\s+OR\s+REPLACE\s+FUNCTION\s+api\.{legacy_function}\b', main_api, re.IGNORECASE):
+              raise SystemExit(f'D1-3 主库不得保留认证状态函数：{legacy_function}')
+      for marker in (
+          'record_client_rate_limit_failure',
+          "p_scope NOT IN ('username_probe', 'registration')",
+          "p_dimension NOT IN ('username', 'client_ip')",
+      ):
+          if marker not in auth_api:
+              raise SystemExit(f'Auth 公开入口限流 SQL 合同缺失：{marker}')
+      for marker in (
+          'ApplyClientRateLimitPayload',
+          'normalize_client_ip',
+          'ClientRateLimitOutcome::Success => clear_login_attempts',
+      ):
+          if marker not in identity_executor:
+              raise SystemExit(f'IdentityExecutor 公开入口限流合同缺失：{marker}')
+      if 'pub async fn apply_client_rate_limit' not in auth_client:
+          raise SystemExit('RDaemon IdentityExecutor client 缺少公开入口限流 action')
+      for forbidden in (
+          'create_main_session',
+          'touch_main_session',
+          'delete_main_session',
+          'find_login_attempt',
+          'record_login_failure_atomic',
+          'delete_login_attempt',
+          'create_connection_token',
+          'consume_connection_token',
+          'delete_expired_connection_tokens',
+      ):
+          if forbidden in auth_repository:
+              raise SystemExit(f'RDaemon 不得恢复主库认证状态 Repository：{forbidden}')
+      if '"upsert_session"' in identity_executor or 'upsert_session' in auth_client:
+          raise SystemExit('IdentityExecutor 不得恢复遗留 Session upsert action')
+      identity_sql = Path('Plugins/identityExecutor/scripts/sql')
+      grants = (identity_sql / 'grants.psql').read_text(encoding='utf-8')
+      atomic = (identity_sql / 'atomic.psql').read_text(encoding='utf-8')
+      for marker in ('DELETE FROM auth.auth_credentials', 'identity.stage_password', 'identity.commit_password',
+                     'DEFERRABLE INITIALLY DEFERRED', 'missing_identity_commit', 'p.expires_at>clock_timestamp()'):
+          if marker not in atomic:
+              raise SystemExit(f'身份事务合同缺失：{marker}')
+      if 'identity.finish_credential_change' in auth_api + atomic or "'finish_credential_change'" in grants:
+          raise SystemExit('不得恢复跨库凭据结算入口')
+      if any(x in auth_initializer for x in ('CREATE DATABASE','ALTER DATABASE','DROP DATABASE')):
+          raise SystemExit('身份初始化器不得接管主库')
+      for marker in ('NOLOGIN NOSUPERUSER','NOBYPASSRLS','clear_role_memberships','0600',
+                     'device_manage','adms_auth_owner','adms_auth_app','--single-transaction',
+                     'owners.psql','atomic.psql','grants.psql','render-contract.sh'):
+          if marker not in auth_initializer:
+              raise SystemExit(f'身份初始化器缺少合同：{marker}')
+      for marker in ('REVOKE ALL ON ALL TABLES IN SCHEMA auth, auth_audit',
+                     'GRANT USAGE ON SCHEMA identity','identity.commit_password(uuid,text,text)',
+                     'identity.sync_credentials(text[],bigint[],text)','identity.revoke_credentials(text[],bigint[],text)','REVOKE EXECUTE ON ALL FUNCTIONS'):
+          if marker not in grants:
+              raise SystemExit(f'身份权限合同缺失：{marker}')
+      if re.search(r'GRANT\s+(?:SELECT|ALL|EXECUTE ON ALL)\b',grants,re.I):
+          raise SystemExit('身份域禁止整批授予表读取或函数执行权限')
+      if re.search(r'\b(?:FROM|INTO|UPDATE|DELETE\s+FROM)\s+(?:auth|auth_audit|data)\.', identity_executor, re.IGNORECASE):
+          raise SystemExit('IdentityExecutor 必须通过 identity 函数访问私有表')
+      for marker in (
+          'ADMS_AUTH_SESSION_DIGEST_SECRET',
+          'sessionDigestSecret',
+          'sessionSecret: "{auth_session_digest_secret}"',
+          'IdentityExecutor HMAC 与 Session digest secret 必须独立',
+      ):
+          if marker not in preflight:
+              raise SystemExit(f'部署期 Auth Session digest secret 注入缺少合同：{marker}')
+      secret_cache_block = identity_executor.split('fn response_contains_secret', 1)[1].split('}', 1)[0]
+      if not all(action in secret_cache_block for action in ('authenticate_credentials', 'issue_session', 'issue_ticket')):
+          raise SystemExit('login proof、Session 与 Ticket 明文响应不得写入幂等缓存')
+      iam_service = Path('RDaemon/src/service/iam.rs').read_text(encoding='utf-8')
+      gateway_control = Path('RDaemon/src/plugin/gateway_control.rs').read_text(encoding='utf-8')
+      reset_development = Path('.gitlab/scripts/reset-development.sh').read_text(encoding='utf-8')
+      for marker in (
+          'validate_login_username_input(&request.username)',
+          '.login_tenant(&request.tenant_code)',
+          '.query_identity_directory(tenant.map(|(id, _)| id), &request.username)',
+          'if principal.as_ref() != Some(&authenticated.principal_id)',
+          '.active_principal(&authenticated.principal_id, session_epoch, tenant_id)',
+          '.issue_session_from_proof(&authenticated.login_proof, &user, session_epoch)',
+          '.active_principal(',
+          'binding.tenant_id',
+          'session.session_id != expected_session_id',
+          '.revoke_session(&session.session_id)',
+          'self.current_session_by_hash(&session_hash).await',
+          '.resolve_identity_context(session_hash)',
+          '.refresh_session(',
+          'ensure_session_matches_current_iam',
+          'session.authz_version_snapshot != user.authz_version',
+          'revoke_session(&session_hash)',
+      ):
+          if marker not in auth_service:
+              raise SystemExit(f'D1-2 认证权威切换缺少合同：{marker}')
+      login_block = auth_service.split('pub async fn login(', 1)[1].split('async fn issue_session_from_proof', 1)[0]
+      for forbidden in (
+          'verify_password_blocking',
+          'find_credential_by_username',
+          'normalize_iam_username',
+          'upsert_session',
+      ):
+          if forbidden in login_block:
+              raise SystemExit(f'RDaemon 登录不得继续执行旧认证或兼容 Session 写入：{forbidden}')
+      if 'decoy_password_hash' in rdaemon_state:
+          raise SystemExit('RDaemon 不得保留 IdentityExecutor 已接管的登录 decoy 凭据材料')
+      rdaemon_crypto = Path('RDaemon/src/security/crypto.rs').read_text(encoding='utf-8')
+      for forbidden in (
+          'PasswordHashSection',
+          'password_hash_limiter',
+          'validate_password_hash_config',
+          'hash_password(',
+      ):
+          if forbidden in rdaemon_config + rdaemon_state + rdaemon_crypto:
+              raise SystemExit(f'RDaemon 不得保留密码哈希运行能力：{forbidden}')
+      if 'identityExecutor authentication maxConcurrentPasswordChecks' not in preflight:
+          raise SystemExit('IdentityExecutor 密码校验并发配置必须来自执行面专属配置')
+      for marker in (
+          'ClientRateLimitScope::UsernameProbe',
+          'ClientRateLimitScope::Registration',
+          'ClientRateLimitOutcome::Check',
+          'ClientRateLimitOutcome::Failure',
+          'ClientRateLimitOutcome::Success',
+      ):
+          if marker not in auth_service:
+              raise SystemExit(f'RDaemon 公开入口必须使用 IdentityExecutor 限流合同：{marker}')
+      # 凭据提交、回滚、重试与名称保留由临时 PostgreSQL 集群执行真实事务覆盖。
+      for forbidden in (
+          'sync_credential_by_id(&user_id)',
+          'revoke_credential(&user.id)',
+          'auth.revoke_credential(user_id)',
+          'list_credentials_bound_to_role(&role_id)',
+      ):
+          if forbidden in iam_service + iam_repository:
+              raise SystemExit(f'D1-3 不得恢复主库认证投影双写：{forbidden}')
+      if 'main_session.authz_version_snapshot' not in gateway_control:
+          raise SystemExit('Gateway Ticket 兑换必须传递当前 Session authz_version snapshot')
+      remote_service = Path('RDaemon/src/service/remote.rs').read_text(encoding='utf-8')
+      for marker in (
+          '.find_user_by_id(&binding.user_id)',
+          'current_iam_allows_ticket(&current_user, &binding)',
+          'user.authz_version == binding.authz_version_snapshot',
+          'current_iam_rejects_disabled_stale_or_different_ticket_principal',
+      ):
+          if marker not in remote_service:
+              raise SystemExit(f'Gateway Ticket 兑换必须重新复核当前 IAM：{marker}')
+      ticket_load = remote_service.index('.find_session(&session_id)')
+      target = gateway.index('action: "ticket_target"')
+      consume = gateway.index('.consume_ticket(', target)
+      confirm = gateway.index('request.action = "redeem"', consume)
+      if not target < consume < confirm or '.consume_ticket(' in remote_service:
+          raise SystemExit('Gateway 必须直接消费票据并向控制面提交回执')
+      ticket_consume = remote_service.index('.redeem_ticket_receipt(', ticket_load)
+      ticket_iam = remote_service.index('.find_user_by_id(&binding.user_id)', ticket_consume)
+      if not ticket_load < ticket_consume < ticket_iam:
+          raise SystemExit('Ticket 兑换必须先验证远程业务 Session，再核销回执并复核当前 IAM')
+      for marker in (
+          'session.main_session_id != expected_main_session_id',
+          'ticket_binding_matches_session(&binding, &session, expected_authz_version, now)',
+          'current_iam_allows_ticket(&current_user, &binding)',
+      ):
+          if marker not in remote_service:
+              raise SystemExit(f'Ticket 兑换绑定合同缺失：{marker}')
+      for marker in (
+          'ADMS_PLAYBACK_TOKEN_SECRET',
+          'playbackTokenSecret: "{playback_token_secret}"',
+          '回放票据 secret 必须与 IdentityExecutor secret 独立',
+          'unset ADMS_AUTH_HMAC_SECRET ADMS_AUTH_SESSION_DIGEST_SECRET ADMS_PLAYBACK_TOKEN_SECRET',
+      ):
+          if marker not in preflight:
+              raise SystemExit(f'部署期录像回放密钥注入缺少合同：{marker}')
+      for marker in (
+          'pub const PLAYBACK_TOKEN_CONTEXT: &str = "recording-playback-token";',
+          'playback_token_secret',
+          'production_rejects_reused_playback_secret',
+      ):
+          if marker not in security_contract + rdaemon_state + rdaemon_config:
+              raise SystemExit(f'录像回放 capability 密钥隔离合同缺失：{marker}')
+      if 'connectionTokenSecret:' in runtime_config:
+          raise SystemExit('运行配置不得保留旧 connectionTokenSecret')
+      for marker in (
+          'ADMS_BOOTSTRAP_ADMIN_PASSWORD_FILE',
+          'validate_auth_bootstrap_password',
+          'require_private_data_file "$source_file" "bootstrap 管理员密码 File variable"',
+          'maxConcurrentPasswordChecks',
+      ):
+          if marker not in preflight:
+              raise SystemExit(f'Auth bootstrap 预检缺少合同：{marker}')
+      for marker in (
+          'bootstrap_auth_credential',
+          'bootstrap-credential',
+          'IDENTITY_EXECUTOR_CONFIG',
+          'ADMS_BOOTSTRAP_ADMIN_PASSWORD_FILE',
+          'require_private_data_file "$AUTH_BOOTSTRAP_PASSWORD_FILE"',
+          'any(character.isascii() and character.isdigit() for character in password)',
+      ):
+          if marker not in deploy:
+              raise SystemExit(f'Auth bootstrap 部署缺少合同：{marker}')
+      bootstrap_block = deploy.split('bootstrap_auth_credential() {', 1)[1].split(
+          '\n\nruntime_probe() {', 1
+      )[0]
+      bootstrap_command = bootstrap_block.index('bootstrap-credential')
+      bootstrap_cleanup = bootstrap_block.index(
+          'as_root rm -f -- "$AUTH_BOOTSTRAP_PASSWORD_FILE"', bootstrap_command
+      )
+      if bootstrap_cleanup <= bootstrap_command:
+          raise SystemExit('Auth bootstrap 成功后必须立即删除 GitLab File variable 临时文件')
+      for forbidden in (
+          'stage_auth_bootstrap_password',
+          'AUTH_BOOTSTRAP_PASSWORD_FILE="$ROOT/shared/.auth-bootstrap-password"',
+      ):
+          if forbidden in preflight + deploy:
+              raise SystemExit(f'bootstrap 管理员密码不得跨 Job 暂存在部署目录：{forbidden}')
+      for marker in (
+          'read_bootstrap_credential',
+          'std::io::stdin().is_terminal()',
+          'valid_bootstrap_password',
+          'BOOTSTRAP_PRINCIPAL_ID',
+          'identity.bootstrap_credential',
+      ):
+          if marker not in identity_executor:
+              raise SystemExit(f'IdentityExecutor bootstrap 命令缺少合同：{marker}')
+      for forbidden in (
+          'ADMS_AUTH_BOOTSTRAP_CREDENTIAL_FILE',
+          'CREATE TEMP TABLE bootstrap_credential',
+          '\\copy bootstrap_credential FROM STDIN WITH (FORMAT csv)',
+      ):
+          if forbidden in reset_development + auth_initializer + preflight:
+              raise SystemExit(f'Auth bootstrap 不得恢复旧 CSV/hash 导入链路：{forbidden}')
+      for schema in (
+          Path('scripts/sql/schema.postgres.sql'),
+          Path('Plugins/identityExecutor/scripts/sql/schema.postgres.sql'),
+          Path('Plugins/storageExecutor/scripts/sql/schema.postgres.sql'),
+          Path('Plugins/snmpWatcher/scripts/sql/schema.postgres.sql'),
+      ):
+          content = schema.read_text(encoding='utf-8')
+          names = ('identity','auth','auth_audit') if 'identityExecutor' in schema.parts else ('api','data','audit')
+          for marker in (f'CREATE SCHEMA IF NOT EXISTS {name};' for name in names):
+              if marker not in content:
+                  raise SystemExit(f'{schema} 缺少私有 schema：{marker}')
+          if re.search(r'CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?public\.', content, re.IGNORECASE):
+              raise SystemExit(f'{schema} 不得在 public schema 创建业务表')
+          if f'SET search_path = {names[1]}, {names[2]}, {names[0]}, pg_catalog;' not in content:
+              raise SystemExit(f'{schema} 必须固定私有 schema search_path')
+      runtime_sources = [
+          *Path('RDaemon/src').rglob('*.rs'),
+          *Path('Plugins/identityExecutor/src').rglob('*.rs'),
+          *Path('Plugins/storageExecutor/src').rglob('*.rs'),
+          *Path('Plugins/snmpWatcher/src').rglob('*.rs'),
+      ]
+      runtime_ddl = re.compile(
+          r'sqlx::query(?:_scalar|_as)?(?:\s*::[^\(]+)?\s*\(\s*r?#*"[^"\n]*'
+          r'(?:CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE)\s+'
+          r'(?:TABLE|SCHEMA|DATABASE|ROLE|FUNCTION|INDEX|VIEW|SEQUENCE)',
+          re.IGNORECASE,
+      )
+      for source in runtime_sources:
+          content = source.read_text(encoding='utf-8')
+          if runtime_ddl.search(content):
+              raise SystemExit(f'运行时代码不得执行 DDL：{source}')
+      direct_write = re.compile(
+          r'(?i)(?:'
+          r'INSERT\s+INTO\s+([A-Za-z_][A-Za-z0-9_.]*)'
+          r'|UPDATE\s+([A-Za-z_][A-Za-z0-9_.]*)\s+SET'
+          r'|DELETE\s+FROM\s+([A-Za-z_][A-Za-z0-9_.]*)'
+          r')'
+      )
+      direct_write_sources = [
+          *Path('RDaemon/src/repository').rglob('*.rs'),
+          Path('Plugins/identityExecutor/src/main.rs'),
+          Path('Plugins/storageExecutor/src/main.rs'),
+          Path('Plugins/storageExecutor/src/replication.rs'),
+          Path('Plugins/snmpWatcher/src/executor.rs'),
+      ]
+      for source in direct_write_sources:
+          content = source.read_text(encoding='utf-8')
+          executable_source = re.sub(r'/\*.*?\*/', '', content, flags=re.DOTALL)
+          executable_source = re.sub(r'(?m)^\s*//.*$', '', executable_source)
+          for match in direct_write.findall(executable_source):
+              table = next(value for value in match if value)
+              raise SystemExit(f'运行角色不得直接写业务表，必须调用 api 函数：{source}:{table}')
+      for source in Path('RDaemon/src/repository').rglob('*.rs'):
+          content = source.read_text(encoding='utf-8')
+          executable_source = re.sub(r'/\*.*?\*/', '', content, flags=re.DOTALL)
+          executable_source = re.sub(r'(?m)^\s*//.*$', '', executable_source)
+          if re.search(r'\bFOR\s+UPDATE\b', executable_source, re.IGNORECASE):
+              raise SystemExit(
+                  f'运行角色对业务表只有 SELECT，Repository 不得使用 FOR UPDATE，'
+                  f'请使用事务级 advisory lock：{source}'
+              )
+      lock_source = Path('RDaemon/src/repository/lock.rs').read_text(encoding='utf-8')
+      for marker in (
+          'pg_catalog.pg_advisory_xact_lock',
+          'pg_catalog.hashtextextended',
+          'pub(crate) async fn lock_resource',
+      ):
+          if marker not in lock_source:
+              raise SystemExit(f'事务级 advisory lock 共享实现缺少合同：{marker}')
+      if 'ACTIVATION_POLICY' not in validator or 'fixed-units-v1' not in validator:
+          raise SystemExit('ActivationManifest 必须绑定固定激活策略')
+      if 'TcpListener' in gateway or '18086' in gateway or 'BASE_CONNECTION_GATEWAY_BIND' in gateway:
+          raise SystemExit('Gateway 不得监听旧 TCP 回环端口')
+      if (
+          'state_and_sessions: AtomicU64' not in gateway_lifecycle
+          or 'try_acquire_session' not in gateway_lifecycle
+          or 'impl Drop for GatewaySession' not in gateway_lifecycle
+          or 'concurrent_leases_cannot_escape_the_drain_count' not in gateway_lifecycle
+          or 'StatusCode::SERVICE_UNAVAILABLE' not in gateway
+          or 'RETRY_AFTER' not in gateway
+      ):
+          raise SystemExit('Gateway 排空状态、原子准入、活跃会话 lease 或 503 合同缺失')
+      # FIX-01：面板访问白名单必须存在"配置写入 → 条件判断 → 执行引擎"的完整消费链。
+      # 这里同时做反向断言：白名单键存在却没有消费方，或 Gateway 仍保留与 system_settings
+      # 并行的启动期静态白名单，都必须让 verify:ci 失败。
+      panel_origin = Path('RDaemon/src/security/panel_origin.rs').read_text(encoding='utf-8')
+      system_service = Path('RDaemon/src/service/system.rs').read_text(encoding='utf-8')
+      if 'pub mod panel_origin;' not in security_contract:
+          raise SystemExit('security 模块必须导出面板白名单判定内核 panel_origin')
+      for marker in (
+          'pub fn normalize_origin',
+          'pub fn origin_matches_any',
+          'pub fn origin_authority_matches_host',
+      ):
+          if marker not in panel_origin:
+              raise SystemExit(f'面板白名单判定内核缺少合同：{marker}')
+      for marker in (
+          'const KEY_PANEL_WHITELIST: &str = "panel.access.whitelist";',
+          'pub async fn get_panel_whitelist',
+      ):
+          if marker not in system_service:
+              raise SystemExit(f'面板白名单唯一事实源缺少合同：{marker}')
+      for marker in (
+          '"authorize_origin" => authorize_origin(state, request).await,',
+          'SystemService::new(state).get_panel_whitelist()',
+          'view.effective_origin_patterns',
+          'panel_origin::normalize_origin',
+          'panel_origin::origin_matches_any',
+          'panel_origin::origin_authority_matches_host',
+      ):
+          if marker not in gateway_control:
+              raise SystemExit(f'面板访问白名单被写入但缺少消费方：{marker}')
+      for marker in (
+          'async fn origin_is_allowed',
+          'action: "authorize_origin"',
+          'Some(response) if response.ok',
+      ):
+          if marker not in gateway:
+              raise SystemExit(f'Gateway 未通过控制面强制执行面板访问白名单：{marker}')
+      if 'BASE_CONNECTION_GATEWAY_ALLOWED_ORIGINS' in gateway:
+          raise SystemExit('Gateway 不得保留与 system_settings 并行的启动期静态白名单')
+      legacy_snmp_control_markers = (
+          'snmp_api_port',
+          'ADMS_SNMP_API_PORT',
+          'SNMP_WATCHER_API_HOST',
+          'SNMP_WATCHER_API_PORT',
+      )
+      for marker in legacy_snmp_control_markers:
+          if any(
+              marker in content
+              for content in (pipeline, inputs_writer, script_library, deploy, snmp_worker_config)
+          ):
+              raise SystemExit(f'SNMP Worker 旧 TCP 控制参数仍被引用：{marker}')
+      if any(marker in snmp_worker_header for marker in ('api_host', 'api_port', 'trap_host', 'trap_port')):
+          raise SystemExit('SNMP Worker 配置结构不得保留旧 TCP 控制或无效 Trap 监听字段')
+      if 'AF_INET' in snmp_worker_server or 'sw_http_open_inet' in snmp_worker_server:
+          raise SystemExit('SNMP Worker 控制 API 只能监听 Unix socket')
+      if 'config->api_socket_path[0] == 0' not in snmp_worker_server:
+          raise SystemExit('SNMP Worker 缺失 Unix socket 必须启动失败')
+      if any(marker in snmp_executor for marker in (r'\"listenHost\"', r'\"listenPort\"')):
+          raise SystemExit('SNMP Worker 快照不得携带已废弃的 Trap 监听字段')
+      if 'ADMS_PIPELINE_INPUT_SCHEMA="4"' not in script_library or "printf 'SCHEMA_VERSION=4\\n'" not in inputs_writer:
+          raise SystemExit('删除 SNMP TCP Input 后必须升级 Pipeline Inputs 合同版本')
+      if Path('scripts/remote/build-remote.sh').exists():
+          raise SystemExit('旧手工远程构建入口必须删除，部署只能经过受保护 固定 Bash adapter 链')
+      for content in (gitignore, codeowners, contributing, readme, ci_readme, script, preflight):
+          if 'Cert/' in content:
+              raise SystemExit('旧 Cert/ 证书目录仍存在有效引用，必须统一使用项目根目录 Certs/')
+      if '/Certs/*.key' not in gitignore or '../Certs/' not in readme or '项目根目录 `Certs/`' not in ci_readme:
+          raise SystemExit('证书迁移后缺少项目根目录 Certs/ 合同说明')
+      if Path('Cert').exists():
+          raise SystemExit('旧 Cert/ 目录必须从代码主仓删除')
+      legacy_worker_config = ('SNMP_WATCHER_CONFIG_PATH', 'SNMP_WATCHER_OID_PROFILES_PATH', 'config/current')
+      if 'configDir:' in runtime_config or any(
+          marker in content
+          for marker in legacy_worker_config
+          for content in (snmp_service, snmp_host, deploy, snmp_manifest, snmp_descriptor)
+      ):
+          raise SystemExit('SNMP worker 不得继续使用共享 YAML 配置目录')
+      if Path('Plugins/snmpWatcher/config/plugin.yml').exists() or Path('Plugins/snmpWatcher/config/oid-profiles.yml').exists():
+          raise SystemExit('SNMP worker 旧 YAML 配置模板必须删除')
+      if 'stage_worker_snapshot' not in snmp_executor or 'write_worker_snapshot' not in snmp_executor:
+          raise SystemExit('SNMP executor 必须从无凭据快照经 Unix socket 提供 worker 配置')
+      if 'worker_snapshot_json JSONB' not in snmp_schema or 'worker_snapshot' not in snmp_snapshot_client:
+          raise SystemExit('SNMP worker 快照必须由 adms_snmp 保存并经固定 IPC 动作读取')
+      if (
+          'SaveDeviceMonitoring' not in snmp_executor
+          or 'encrypt_credential' not in snmp_executor
+          or 'api.upsert_snmp_credentials' not in snmp_api
+          or 'credentialKeyPath' not in snmp_config
+      ):
+          raise SystemExit('SNMP 配置与凭据必须由执行面单事务托管')
+      legacy_main_tables = (
+          'snmp_oid_library',
+          'device_snmp_config',
+          'snmp_monitor_items',
+          'snmp_history',
+          'snmp_trigger_rules',
+          'snmp_trigger_state',
+          'snmp_action_rules',
+          'snmp_action_dispatch',
+          'snmp_runner_config',
+      )
+      for table in legacy_main_tables:
+          if f'CREATE TABLE {table} (' in main_schema:
+              raise SystemExit(f'D2-3 RDaemon 主库不得继续持有 SNMP 权威表：{table}')
+      legacy_main_api = (
+          'upsert_snmp_runner_config',
+          'create_snmp_oid_library',
+          'upsert_device_snmp_config',
+          'replace_snmp_monitor_items',
+          'insert_snmp_history',
+          'delete_snmp_history_older_than',
+          'upsert_snmp_trigger_rule',
+          'delete_snmp_trigger_rule',
+          'upsert_snmp_trigger_state',
+          'upsert_snmp_action_rule',
+          'delete_snmp_action_rule',
+          'insert_snmp_action_dispatch',
+      )
+      for function in legacy_main_api:
+          if f'FUNCTION api.{function}(' in main_api:
+              raise SystemExit(f'D2-3 RDaemon 主库不得继续暴露 SNMP 权威 API：{function}')
+      for repository in ('snmp.rs', 'snmp_action.rs', 'snmp_trigger.rs'):
+          if Path('RDaemon/src/repository', repository).exists():
+              raise SystemExit(f'D2-3 RDaemon 主库 SNMP Repository 必须删除：{repository}')
+      executor_device_schema_marker = 'CREATE TABLE snmp_device_config ('
+      if executor_device_schema_marker not in snmp_schema:
+          raise SystemExit('SNMP Executor 数据库缺少设备配置表')
+      executor_device_schema = snmp_schema.split(executor_device_schema_marker, 1)[1].split(');', 1)[0]
+      if 'encrypted_community TEXT' not in executor_device_schema:
+          raise SystemExit('SNMP Executor 必须加密托管设备 community')
+      if '"community": target.community' in rdaemon_snmp:
+          raise SystemExit('RDaemon worker 快照不得携带设备 community')
+      runner_config_marker = 'CREATE TABLE snmp_runner_config ('
+      if runner_config_marker not in snmp_schema:
+          raise SystemExit('SNMP Executor 数据库缺少 runner 配置表')
+      runner_config_migration_marker = 'CREATE TABLE IF NOT EXISTS snmp_runner_config ('
+      if (
+          runner_config_migration_marker not in snmp_runner_migration
+          or 'for migration in "$SCHEMA_DIR"/[0-9]*.postgres.sql' not in snmp_initializer
+          or 'audit.schema_migrations' not in snmp_initializer
+      ):
+          raise SystemExit('SNMP Executor 已存在数据库缺少可追踪的 runner 配置迁移')
+      runner_config_schema = snmp_schema.split(runner_config_marker, 1)[1].split(');', 1)[0]
+      if 'community' in runner_config_schema:
+          raise SystemExit('RDaemon 全局 runner 配置不得保存 community')
+      if '"community": record.community' in rdaemon_snmp or 'defaults.community' in rdaemon_config:
+          raise SystemExit('RDaemon 全局配置和 worker 快照不得携带 community')
+      if 'target->community[0] ? target->community : "public"' in snmp_poll:
+          raise SystemExit('SNMP worker 不得在凭据缺失时回退到 public')
+      probe_contract = (
+          'Request::Probe',
+          'resolve_probe_target',
+          'PROBE_DEVICE_COOLDOWN',
+          'MAX_CONCURRENT_PROBES',
+          'EXPECTED_WORKER_SOCKET_PATH',
+      )
+      if any(marker not in snmp_executor for marker in probe_contract):
+          raise SystemExit('SNMP Executor 缺少活动快照、速率或并发 probe 合同')
+      if any(marker not in snmp_worker_server for marker in ('POST /probe?', 'SO_PEERCRED', 'probe_caller_is_executor')):
+          raise SystemExit('SNMP worker probe 必须仅允许同执行身份经 Unix socket 调用')
+      # FIX-13：控制 API 的其余端点必须有**每请求**调用方校验，不能只依赖 socket 权限位
+      # 与组归属（组内任意进程可越权触发 reload / poll-now 并读取 samples 与 status）。
+      for control_route in (
+          'POST /reload',
+          'POST /poll-now',
+          'GET /samples/since',
+          'GET /samples/latest',
+          'GET /status',
+      ):
+          if control_route not in snmp_worker_server:
+              raise SystemExit(f'FIX-13：SNMP 控制 API 路由缺失 {control_route}')
+      if 'control_caller_is_allowed' not in snmp_worker_server:
+          raise SystemExit('FIX-13：SNMP 控制 API 必须校验配置的调用方 UID')
+      if 'read_caller_is_allowed' not in snmp_worker_server:
+          raise SystemExit('FIX-13：SNMP 读端点必须有调用方校验')
+      if 'peer_uid' not in snmp_worker_server or 'SO_PEERCRED' not in snmp_worker_server:
+          raise SystemExit('FIX-13：调用方校验必须基于 SO_PEERCRED 且 fail-closed')
+      # 控制 UID 必须由部署链路注入，否则 worker 会退化为"仅同 UID 可调用"而拒绝 RDaemon。
+      if 'SNMP_WATCHER_CONTROL_UID' not in snmp_worker_config:
+          raise SystemExit('FIX-13：worker 必须支持 SNMP_WATCHER_CONTROL_UID 配置')
+      if 'SNMP_WATCHER_CONTROL_UID=__ADMS_RDAEMON_UID__' not in snmp_service:
+          raise SystemExit('FIX-13：systemd 单元必须以 RDaemon UID 注入控制面调用方边界')
+      if '__ADMS_RDAEMON_UID__' not in deploy_script:
+          raise SystemExit('FIX-13：deploy.sh 必须解析并替换 __ADMS_RDAEMON_UID__ 占位符')
+      if 'sw_snmp_probe' not in snmp_poll or 'sw_lease_validate_target' not in snmp_poll:
+          raise SystemExit('SNMP worker probe 必须从活动内存配置执行并重新验证 CredentialLease')
+      if 'SNMP connection test requires a worker probe endpoint' in rdaemon_snmp_module:
+          raise SystemExit('SNMP test 端点不得继续返回 501')
+      if 'let desired_revision = record.updated_at.to_string()' in rdaemon_snmp:
+          raise SystemExit('SNMP snapshot revision 不得复用 updated_at')
+      if 'Uuid::new_v4().to_string()' not in rdaemon_snmp:
+          raise SystemExit('SNMP snapshot revision 必须使用安全随机 UUID')
+      if (
+          'DiscardWorkerSnapshot' not in snmp_executor
+          or 'discard_worker_snapshot' not in rdaemon_snmp
+          or 'worker_revision_from_body' not in rdaemon_snmp
+      ):
+          raise SystemExit('SNMP reload 失败必须恢复旧活动快照选择')
+      if 'ON CONFLICT (revision) DO UPDATE' in snmp_executor:
+          raise SystemExit('SNMP 配置快照 revision 不得被覆盖更新')
+      snmp_authority_contract = (
+          ('RDaemon 权威快照', rdaemon_snmp, 'authorityItems'),
+          ('SNMP Executor 告警入口', snmp_executor, 'Request::EvaluateAlerts'),
+          ('SNMP 权威模块', snmp_authority, 'pub async fn evaluate_alerts'),
+          ('RDaemon SNMP IPC client', rdaemon_snmp_executor, '"action": "evaluate_alerts"'),
+          ('RDaemon 告警编排', ''.join(rdaemon_snmp_alerter.split()), 'self.executor.evaluate_alerts(tenant_id,&ids,now_epoch_millis()).await?'),
+          ('SNMP 权威 schema', snmp_schema, 'CREATE TABLE snmp_alert ('),
+          ('主库脱敏投影', main_api, 'api.upsert_snmp_alert_projection'),
+          ('投影 Repository', alerts_repository, 'upsert_snmp_projection'),
+      )
+      for label, content, marker in snmp_authority_contract:
+          if marker not in content:
+              raise SystemExit(f'D2-3 {label}缺少合同：{marker}')
+      collector_body = rdaemon_snmp.split('pub async fn collect_samples', 1)[1].split(
+          'pub async fn renew_active_credential_leases', 1
+      )[0]
+      if 'snmp_history' in collector_body or 'insert_history' in collector_body:
+          raise SystemExit('D2-3 采集路径不得继续写主库 snmp_history')
+      if 'SnmpRepository' in rdaemon_snmp_alerter or '.repository.' in rdaemon_snmp_alerter:
+          raise SystemExit('D2-3 RDaemon 告警决策不得读取主库 SNMP Repository')
+      if 'SnmpRepository' in rdaemon_snmp_action or 'SnmpActionRepository' in rdaemon_snmp_action:
+          raise SystemExit('D2-3 动作去重、静默和通知状态不得读取主库 SNMP Repository')
+      # D2-3 更新（PLAN-03 A4）：原先要求"跨库审计失败必须显式记录已提交的权威变更"。
+      # 该窗口已由 A3 消除——权威写入在**同一 SQL 事务**内入队 outbox，由 relay 落审计，
+      # 不再存在"权威已提交、审计只能事后另起事务补写"的路径。
+      # 故改为断言**旧路径不得回潮**（这比删掉断言更严：它禁止 reintroduce）。
+      if 'snmp_authority_audit_partial_commit' in rdaemon_snmp:
+          raise SystemExit(
+              'D2-3/A4：审计已由 outbox+relay 承担，不得恢复"提交后另起事务补写审计"',
+          )
+      if 'record_authority_commit_audit' in rdaemon_snmp:
+          raise SystemExit('D2-3/A4：不得恢复 record_authority_commit_audit（窗口已消除）')
+      if 'delete_device_authority' in assets_service:
+          raise SystemExit('设备删除事务不得直接修改 SNMP 权威库；后续清理由持久任务接管')
+      for marker in (
+          'snmp_sample_target_not_active',
+          'pg_catalog.pg_advisory_xact_lock',
+          'uk_snmp_action_dispatch_dedup',
+          'deny_unknown_fields',
+          'validate_authority_request',
+          'audit.is_valid_snmp_oid_map',
+          'audit.is_valid_snmp_json_text',
+          'audit.is_valid_snmp_value_map',
+          'delete_snmp_device_authority',
+      ):
+          if marker not in snmp_api + snmp_schema + snmp_executor + snmp_authority:
+              raise SystemExit(f'D2-3 SNMP 权威输入、并发或幂等合同缺失：{marker}')
+      if 'ReadWritePaths=__DEPLOY_ROOT__/shared/plugin-config/snmp-watcher' in snmp_service_rdaemon:
+          raise SystemExit('RDaemon 不得写入 SNMP worker 配置目录')
+      for ipc_directory in (
+          '/run/devicemanage/snmp-watcher',
+          '/run/devicemanage/storage-executor',
+          '/run/devicemanage/identity-executor',
+          '/run/devicemanage/notification-executor',
+          '/run/devicemanage/idcl-executor',
+      ):
+          if f'ReadWritePaths={ipc_directory}' not in snmp_service_rdaemon:
+              raise SystemExit(f'RDaemon 缺少受控 IPC socket 沙箱路径：{ipc_directory}')
+      for forbidden_path in (
+          '__DEPLOY_ROOT__/shared/plugin-config',
+          '__DEPLOY_ROOT__/shared/worker-snapshot',
+      ):
+          if f'ReadWritePaths={forbidden_path}' in snmp_service_rdaemon:
+              raise SystemExit(f'RDaemon 不得写入共享配置或快照目录：{forbidden_path}')
+      if (
+          'pub const PUBLIC_WEBSOCKET_PATH: &str = "/ws/connection";' not in rdaemon_lib
+          or 'PUBLIC_WEBSOCKET_PATH' not in gateway.split('use adms_rdaemon::gateway_protocol', 1)[1].split(';', 1)[0]
+          or 'route(PUBLIC_WEBSOCKET_PATH, get(websocket))' not in gateway
+          or 'LEGACY_WEBSOCKET_PATH' in gateway
+          or 'websocket_endpoint_gone' in gateway
+      ):
+          raise SystemExit('Gateway 必须只在唯一入口升级，不保留旧入口兼容 handler')
+      if (
+          'use crate::gateway_protocol::PUBLIC_WEBSOCKET_PATH;' not in remote_service
+          or remote_service.count('websocket_path: PUBLIC_WEBSOCKET_PATH.to_string()') != 1
+          or not re.search(r"export const DAEMON_WEBSOCKET_PATH = ['\"]/ws/connection['\"] as const", websocket_url)
+          or 'path !== DAEMON_WEBSOCKET_PATH' not in websocket_url
+          or 'websocketPath: typeof DAEMON_WEBSOCKET_PATH' not in websocket_url
+          or 'readTerminalGrant(grant, device.id, protocol)' not in remote_pane
+      ):
+          raise SystemExit('RDaemon 响应和前端 allowlist 必须原子切换到 /ws/connection')
+      if any('/ws/base-connection' in text for text in (websocket_url, remote_workspace, remote_pane)):
+          raise SystemExit('旧 WebSocket 入口不得继续进入前端允许列表或运行时守卫')
+      if (
+          'location = /ws/connection' not in nginx
+          or 'gateway.sock:/ws/connection' not in nginx
+          or '/ws/base-connection' in nginx
+      ):
+          raise SystemExit('nginx 必须只代理唯一 WebSocket 入口')
+      # FIX-28：仓库内两套 Nginx 模板必须行为一致，且**两套都**纳入 CI 校验。
+      # 此前 verify:ci 只检查 CI 渲染模板（.gitlab/webserver/），手工模板
+      # scripts/nginx/adms-v1.conf.template 完全不在覆盖内，故其「旧 WS 入口返回 SPA 200、
+      # /ws/(remote|pty) 代理到 RDaemon」的缺陷不会在 CI 被拦截。
+      manual_nginx_path = Path('scripts/nginx/adms-v1.conf.template')
+      if not manual_nginx_path.is_file():
+          raise SystemExit('FIX-28：手工 Nginx 模板缺失')
+      manual_nginx = manual_nginx_path.read_text(encoding='utf-8')
+      # 只按非注释行判定路由，避免把说明性注释误判为残留。
+      manual_nginx_code = '\n'.join(
+          line for line in manual_nginx.splitlines() if not line.strip().startswith('#')
+      )
+      for manual_marker in (
+          'location = /ws/connection',
+          'gateway.sock:/ws/connection',
+      ):
+          if manual_marker not in manual_nginx_code:
+              raise SystemExit(
+                  f'FIX-28：手工 Nginx 模板缺少与 CI 模板一致的标记 {manual_marker}'
+              )
+      # 已停用入口不得再出现代理（注释除外）。
+      for retired in ('/ws/remote', '/ws/pty', 'ws/(?:remote|pty)', '/ws/base-connection'):
+          if retired in manual_nginx_code:
+              raise SystemExit(f'FIX-28：手工 Nginx 模板不得再代理已停用入口 {retired}')
+      # 日志路径必须可配置且被渲染替换，使两套模板可对齐而不破坏既有采集。
+      for log_marker in ('__NGINX_ACCESS_LOG__', '__NGINX_ERROR_LOG__'):
+          if log_marker not in manual_nginx:
+              raise SystemExit(f'FIX-28：手工 Nginx 模板日志路径必须可配置（缺少 {log_marker}）')
+      install_config = Path('scripts/nginx/install-config.sh').read_text(encoding='utf-8')
+      for log_hook in (
+          'NGINX_ACCESS_LOG)',
+          'NGINX_ERROR_LOG)',
+          'line="${line//__NGINX_ACCESS_LOG__/${nginx_access_log}}"',
+          'line="${line//__NGINX_ERROR_LOG__/${nginx_error_log}}"',
+          'NGINX_ACCESS_LOG 与 NGINX_ERROR_LOG 必须位于同一目录',
+      ):
+          if log_hook not in install_config:
+              raise SystemExit(f'FIX-28：install-config.sh 缺少日志路径装配 {log_hook}')
+      # FIX-27：逐条复核确认的 CI/运维脚本缺陷必须有回归断言。
+      # #6：webserver.sh 的 API 前缀探测结果不得再被 `|| true` 丢弃——
+      #     否则代理未接通时仍会记录「校验通过」。
+      if '"/healthz/live" >/dev/null 2>&1 || true' in webserver:
+          raise SystemExit('FIX-27：webserver.sh 不得丢弃 API 前缀探测结果')
+      if '后端 healthz 未经反向代理可达' not in webserver:
+          raise SystemExit('FIX-27：webserver.sh 必须把后端 healthz 不可达视为校验失败')
+      # #3：generate-release-notes.py 的 git 子进程必须有超时与输出上限，
+      #     且不得再用无界的 check_output。只看**非注释行**——注释里出现
+      #     check_output 是在说明"为何不用它"，不是违规。
+      release_notes = Path('.gitlab/scripts/generate-release-notes.py').read_text(encoding='utf-8')
+      release_notes_code = '\n'.join(
+          line for line in release_notes.splitlines() if not line.strip().startswith('#')
+      )
+      if 'subprocess.check_output' in release_notes_code:
+          raise SystemExit('FIX-27：generate-release-notes.py 不得再用无界的 check_output')
+      for bounded_marker in ('GIT_LOG_TIMEOUT_SECONDS', 'MAX_GIT_LOG_BYTES', 'threading.Thread'):
+          if bounded_marker not in release_notes_code:
+              raise SystemExit(f'FIX-27：git 子进程缺少边界防护 {bounded_marker}')
+      # UPG-01：头像与 Logo 必须共用同一图片上传策略类型，且默认值必须不同。
+      # 若各写一份结构，两处「排除 SVG」的安全策略会随时间漂移；
+      # 若头像沿用该类型的 Default，它会拿到 Logo 的 URL 前缀。
+      config_source = Path('RDaemon/src/config.rs').read_text(encoding='utf-8')
+      if 'pub struct ImageUploadSection' not in config_source:
+          raise SystemExit('UPG-01：logo 与 avatar 必须共用 ImageUploadSection 类型')
+      if 'pub struct LogoUploadSection' in config_source:
+          raise SystemExit('UPG-01：不得为 Logo 单独保留一份上传策略结构（会与头像策略漂移）')
+      if 'default_avatar_upload_section' not in config_source:
+          raise SystemExit('UPG-01：头像必须使用独立的 serde 默认值函数')
+      if 'default_avatar_public_base_url' not in config_source:
+          raise SystemExit('UPG-01：头像必须有自己的 URL 前缀默认值')
+      # 两条上传路径都不得放行 SVG。
+      for forbidden_svg in ('image/svg+xml',):
+          if forbidden_svg in config_source:
+              raise SystemExit('UPG-01：上传白名单不得包含 SVG（图片内嵌脚本 XSS）')
+      # 启动期校验必须同时覆盖 logo 与 avatar 两条上传路径。
+      state_module = Path('RDaemon/src/state.rs').read_text(encoding='utf-8')
+      for upload_key in ('backend.uploads.logo.maxBytes', 'backend.uploads.avatar.maxBytes'):
+          if upload_key not in state_module:
+              raise SystemExit(f'UPG-01：启动期校验缺少 {upload_key}')
+      # 示例配置必须同步登记头像策略。
+      conf_example = Path('conf.yml').read_text(encoding='utf-8')
+      for conf_marker in ('avatar:', 'maxBytes: 1258291', '/api/v1/user-center/avatar'):
+          if conf_marker not in conf_example:
+              raise SystemExit(f'UPG-01：conf.yml 示例缺少头像配置 {conf_marker}')
+      # FIX-12：StorageExecutor 管理面必须与其它执行面同级的签名与重放防护。
+      storage_executor = Path('Plugins/storageExecutor/src/main.rs').read_text(encoding='utf-8')
+      for signing_marker in (
+          'struct SignedRequest',
+          'async fn verify_signed_request',
+          'MAX_CLOCK_SKEW_SECONDS',
+          'used_nonces',
+          'HmacSha256',
+      ):
+          if signing_marker not in storage_executor:
+              raise SystemExit(f'FIX-12：StorageExecutor 缺少签名/重放防护 {signing_marker}')
+      # 验签必须先于业务分发：dispatch 只能在 verify 通过后出现。
+      if storage_executor.index('verify_signed_request(&app') > storage_executor.index('dispatch(app, signed.request'):
+          raise SystemExit('FIX-12：StorageExecutor 必须先验签再分发')
+      storage_client = Path('RDaemon/src/service/storage_executor.rs').read_text(encoding='utf-8')
+      for sender_marker in ('fn sign_request', 'set_hmac_secret', 'STORAGE_EXECUTOR_HMAC_SECRET'):
+          if sender_marker not in storage_client:
+              raise SystemExit(f'FIX-12：RDaemon 侧缺少签名发送 {sender_marker}')
+      if 'serde_json::to_vec(&request)' in storage_client:
+          raise SystemExit('FIX-12：RDaemon 不得再发送未签名请求')
+      # 执行面模板必须由 preflight 渲染，不得再内联构造（与 FIX-20 同源缺陷）。
+      preflight_source = Path('.gitlab/scripts/preflight.sh').read_text(encoding='utf-8')
+      # 部署期占位符必须与渲染器一一对应（双向）。
+      # - 占位符缺渲染器：部署会把字面量 `__GENERATED_X__` 写进运行时配置（可能是密钥字段）；
+      # - 渲染器缺占位符：preflight 的 `count(...) != 1` 判定会在**部署期**直接 die。
+      # 两种情况都应在 MR 阶段被拦住，而不是留到部署时才发现。
+      placeholder_pattern = re.compile(r'__GENERATED_[A-Z0-9_]+__')
+      conf_placeholders = set(placeholder_pattern.findall(Path('conf.yml').read_text(encoding='utf-8')))
+      preflight_placeholders = set(placeholder_pattern.findall(preflight_source))
+      missing_renderers = sorted(conf_placeholders - preflight_placeholders)
+      if missing_renderers:
+          raise SystemExit(f'conf.yml 占位符缺少 preflight 渲染器：{missing_renderers}')
+      orphan_renderers = sorted(preflight_placeholders - conf_placeholders)
+      if orphan_renderers:
+          raise SystemExit(f'preflight 渲染器在 conf.yml 中没有对应占位符：{orphan_renderers}')
+      if not conf_placeholders:
+          raise SystemExit('conf.yml 未发现任何部署期占位符，断言已失去意义，请同步更新')
+      # 渲染是纯字符串替换、不做转义，因此密钥字符集必须先校验，否则会出现
+      # 「部署成功但签名永不匹配」（`\` 被 YAML/JSON 当转义引导符）或配置结构被破坏（`"`）。
+      lib_source = Path('.gitlab/scripts/lib.sh').read_text(encoding='utf-8')
+      if 'require_secret_charset()' not in lib_source:
+          raise SystemExit('lib.sh 必须提供 require_secret_charset（密钥字符集校验）')
+      charset_calls = preflight_source.count('require_secret_charset "')
+      if charset_calls < 7:
+          raise SystemExit(
+              f'preflight 必须对全部部署期密钥/标识调用 require_secret_charset，当前仅 {charset_calls} 处'
+          )
+      for secret_env in (
+          'ADMS_AUTH_HMAC_SECRET',
+          'ADMS_AUTH_SESSION_DIGEST_SECRET',
+          'ADMS_PLAYBACK_TOKEN_SECRET',
+          'ADMS_STORAGE_EXECUTOR_HMAC_SECRET',
+          'ADMS_STORAGE_EXECUTOR_RECORDINGS_HMAC_SECRET',
+          'ADMS_SNMP_EXECUTOR_HMAC_SECRET',
+          'ADMS_JWE_KID',
+      ):
+          if f'require_secret_charset "{secret_env}"' not in preflight_source:
+              raise SystemExit(f'preflight 缺少对 {secret_env} 的字符集校验')
+      # 渲染后必须自检：换行数不变（防注入）且每个值原样保留（防转义改写）。
+      if 'conf.yml 渲染后换行数变化' not in preflight_source:
+          raise SystemExit('preflight 必须在渲染后校验换行数未变化')
+      if 'conf.yml 渲染后未原样保留' not in preflight_source:
+          raise SystemExit('preflight 必须在渲染后校验每个值被原样保留')
+      # 执行面配置模板的每个键都必须在该执行面的 Rust 源码中有声明。
+      # 4 个执行面普遍使用 `deny_unknown_fields`：模板里一旦出现未声明的键（例如大小写笔误
+      # `socketpath` vs `socketPath`），执行面会在**启动时**反序列化失败并退出。
+      # 而 CI 只编译、不渲染配置，这类缺陷在 MR 阶段完全不可见。
+      def _flatten_json_keys(node):
+          keys = set()
+          if isinstance(node, dict):
+              for key, value in node.items():
+                  keys.add(key)
+                  keys |= _flatten_json_keys(value)
+          elif isinstance(node, list):
+              for item in node:
+                  keys |= _flatten_json_keys(item)
+          return keys
+
+      executor_templates = sorted(Path('Plugins').glob('*/config/executor.json.template'))
+      if not executor_templates:
+          raise SystemExit('未找到任何执行面配置模板，装配一致性断言已失去意义')
+      for executor_template in executor_templates:
+          try:
+              template_keys = _flatten_json_keys(
+                  json.loads(executor_template.read_text(encoding='utf-8'))
+              )
+          except json.JSONDecodeError as error:
+              raise SystemExit(f'{executor_template} 不是合法 JSON：{error}')
+          plugin_sources = "\n".join(
+              re.sub(r'//[^\n]*', '', source.read_text(encoding='utf-8'))
+              for source in executor_template.parent.parent.rglob('*.rs')
+          )
+          declared_renames = set(re.findall(r'rename\s*=\s*"([^"]+)"', plugin_sources))
+          declared_fields = set(re.findall(r'\b(\w+)\s*:', plugin_sources))
+          unresolved_keys = sorted(
+              key
+              for key in template_keys
+              if key not in declared_renames
+              and re.sub(r'(?<!^)(?=[A-Z])', '_', key).lower() not in declared_fields
+              and key not in plugin_sources
+          )
+          if unresolved_keys:
+              raise SystemExit(
+                  f'{executor_template} 含执行面未声明的键（会因 deny_unknown_fields 启动失败）：'
+                  f'{unresolved_keys}'
+              )
+      # 渲染产物不得残留 __PLACEHOLDER__：各执行面渲染方式不统一（字符串替换 / 解析后按字段
+      # 覆盖），漏接线会让字面量进入运行时配置——执行面不会启动失败，只会拿着错误的值继续跑。
+      if 'require_rendered_without_placeholders()' not in lib_source:
+          raise SystemExit('lib.sh 必须提供 require_rendered_without_placeholders')
+      residual_guards = preflight_source.count('require_rendered_without_placeholders "$output_file"')
+      if residual_guards < 4:
+          raise SystemExit(
+              f'preflight 的 4 个执行面渲染器都必须调用残留占位符守卫，当前仅 {residual_guards} 处'
+          )
+      for renderer_label in (
+          'StorageExecutor 配置',
+          'SNMP Watcher 配置',
+          'IdentityExecutor 配置',
+          'NotificationExecutor 配置',
+      ):
+          if f'require_rendered_without_placeholders "$output_file" "{renderer_label}"' not in (
+              preflight_source
+          ):
+              raise SystemExit(f'{renderer_label} 渲染器缺少残留占位符守卫')
+      # 4 个执行面库的 init 脚本用相对路径引用**仓库根**的公共 SQL 合同：
+      #   COMMON_CONTRACT="$SCHEMA_DIR/../../../../scripts/sql/common/database-api-contracts.postgres.sql"
+      # 这类跨目录相对路径一旦挪动层级就会静默失效，且只在**部署期**执行 init 时才报错。
+      # FIX-11 收尾：NotificationExecutor 的控制面不得存在"免签名"路径。
+      # 历史缺陷：`verify_request` 在 HMAC 校验之前对 `action == "health"` 直接返回 Ok，
+      # 形成一条不受签名约束的控制面通道。移除依据：仓库内无任何 health 生产者
+      # （RDaemon 只发 send，固定 Bash adapter 只查 socket 文件），且能连上来的 peer 本就必须已配置
+      # caller secret —— 免签对正当调用方零收益，却违反"认证默认开启"。
+      notification_source = Path('Plugins/notificationExecutor/src/main.rs').read_text(
+          encoding='utf-8'
+      )
+      health_action_occurrences = notification_source.count('action == "health"')
+      if health_action_occurrences != 1:
+          raise SystemExit(
+              'FIX-11：NotificationExecutor 中 `action == "health"` 只允许出现在 dispatch 的'
+              f'业务分支里，实际出现 {health_action_occurrences} 次（疑似重新引入免签捷径）'
+          )
+      if 'Response::ok("health"' not in notification_source:
+          raise SystemExit('FIX-11：dispatch 仍须能处理已签名的 health 请求')
+      # A3 试连通道的权限地基：新增组必须在**三处**同时出现，否则部署时 unit 会启动失败
+      # （`Group not found`）——这比"功能不可用"严重得多，故必须机器守住。
+      test_client_group = 'adms-gateway-test-client'
+      if f'readonly ADMS_GATEWAY_TEST_CLIENT_GROUP="{test_client_group}"' not in lib_source:
+          raise SystemExit(f'A3：lib.sh 必须定义并导出组常量 {test_client_group}')
+      # 该变量必须在 lib.sh 出现 ≥4 次：常量定义、待创建组清单、必需组校验清单、grant 行。
+      if lib_source.count('ADMS_GATEWAY_TEST_CLIENT_GROUP') < 4:
+          raise SystemExit(
+              'A3：该组必须同时出现在"待创建组清单"与"必需组校验清单"中（少一处会导致建组或校验失效）'
+          )
+      if '$ADMS_GATEWAY_TEST_CLIENT_GROUP"' not in lib_source:
+          raise SystemExit(f'A3：adms-rdaemon 必须被加入 {test_client_group} 组')
+      rdaemon_unit_text = Path('.gitlab/systemd/adms-rdaemon.service.template').read_text(
+          encoding='utf-8'
+      )
+      if test_client_group not in rdaemon_unit_text:
+          raise SystemExit(f'A3：adms-rdaemon.service 的 SupplementaryGroups 必须包含 {test_client_group}')
+      # A3 试连通道的**跨组件契约**：两侧 socket 路径必须逐字相同。
+      # 历史风险：这是两个不同文件里的字符串常量（Gateway 监听、RDaemon 连接），
+      # 任一侧改动都会让功能静默 100% 失败（连不上就只是 success=false）。
+      gateway_source = Path('RDaemon/src/bin/base_connection_gateway.rs').read_text(
+          encoding='utf-8'
+      )
+      remote_source = Path('RDaemon/src/service/remote.rs').read_text(encoding='utf-8')
+      socket_paths = set(
+          re.findall(r'"/run/devicemanage/gateway-test/[A-Za-z0-9._-]+\.sock"', gateway_source)
+      )
+      socket_paths |= set(
+          re.findall(r'"/run/devicemanage/gateway-test/[A-Za-z0-9._-]+\.sock"', remote_source)
+      )
+      if len(socket_paths) != 1:
+          raise SystemExit(f'A3：两侧试连 socket 路径必须唯一且一致，实际为 {sorted(socket_paths)}')
+      # 硬超时上限必须存在且为 3 秒，并用 clamp 收口（接受调用方更小的值，拒绝更大的值）。
+      if 'const TEST_CONNECT_TIMEOUT_MS: u64 = 3_000;' not in gateway_source:
+          raise SystemExit('A3：Gateway 试连硬超时上限必须为 3000ms')
+      if '.clamp(1_000, TEST_CONNECT_TIMEOUT_MS)' not in gateway_source:
+          raise SystemExit('A3：试连超时必须用 clamp(1s, 上限) 收口，不得直接采用调用方给的值')
+      # 响应不得回传 guacd 原始错误文本：只允许固定的 errorKind 常量。
+      if 'TestConnectionResponse::failed("handshake_failed")' not in gateway_source:
+          raise SystemExit('A3：试连失败必须只回固定 errorKind，不得回传 guacd 错误文本')
+      if re.search(r'TestConnectionResponse::failed\(\s*(?:&)?format!', gateway_source):
+          raise SystemExit('A3：试连失败响应不得拼接内部错误文本')
+      # 请求里不得出现 guacd/socket 路径字段：路径必须由 Gateway 自己决定。
+      if 'socketPath' in remote_source or '"socket_path"' in remote_source:
+          raise SystemExit('A3：RDaemon 试连请求不得携带 socket 路径（须由 Gateway 决定）')
+      # PLAN-03 P3：死信重放的语义必须被机器守住（负责人定案：保留 attempt_count、不做 HTTP 接口）。
+      contract_sql = Path(
+          'scripts/sql/common/database-api-contracts.postgres.sql'
+      ).read_text(encoding='utf-8')
+      if 'api.replay_outbox_dead_letter' not in contract_sql:
+          raise SystemExit('PLAN-03：缺少死信重放函数 api.replay_outbox_dead_letter')
+      replay_start = contract_sql.find('FUNCTION api.replay_outbox_dead_letter')
+      replay_body = contract_sql[replay_start : replay_start + 2000]
+      if "AND status = 'DEAD_LETTER'" not in replay_body:
+          raise SystemExit('PLAN-03：重放只允许从 DEAD_LETTER 出发，否则会与 Worker 的租约竞争')
+      if 'attempt_count = 0' in replay_body:
+          raise SystemExit(
+              'PLAN-03：重放必须**保留** attempt_count（定案）——清零会让永远投不出去的事件被无限重放'
+          )
+      if 'append_command_audit' not in replay_body:
+          raise SystemExit('PLAN-03：重放必须写审计，否则无法追溯谁在反复重放')
+      # PLAN-03 P4：暂停哨兵必须落在 RDaemon 自己的 RuntimeDirectory 内——
+      # 否则运维要新建目录/改权限，等于把"暂停能力"变成一次部署变更。
+      outbox_source = Path('RDaemon/src/service/outbox_worker.rs').read_text(encoding='utf-8')
+      sentinel_match = re.search(
+          r'const PAUSE_SENTINEL: &str = "(/[^"]+outbox-worker\.pause)";', outbox_source
+      )
+      if sentinel_match is None:
+          raise SystemExit('PLAN-03：缺少暂停哨兵常量 PAUSE_SENTINEL')
+      sentinel_path = sentinel_match.group(1)
+      if not sentinel_path.startswith('/run/devicemanage/rdaemon/'):
+          raise SystemExit(
+              f'PLAN-03：暂停哨兵必须位于 /run/devicemanage/rdaemon/ 下，实际为 {sentinel_path}'
+          )
+      if 'paused_now()' not in outbox_source:
+          raise SystemExit('PLAN-03：Worker 循环必须实际检查暂停哨兵')
+      # PLAN-03 P4b 方案 A：审计 relay 的两个 DB 角色**只能 EXECUTE，不得有任何表权限**。
+      # 这是刻意的权限收敛：相关函数都是 SECURITY DEFINER，relay 不需要表权限。
+      # 没有这条断言，未来一句 GRANT ALL 就能静默毁掉该属性，且不会有任何报错。
+      for relay_sql_path in (
+          'scripts/sql/init.postgres.sh',
+          'Plugins/snmpWatcher/scripts/sql/init.postgres.sh',
+      ):
+          relay_sql = Path(relay_sql_path).read_text(encoding='utf-8')
+          if 'RELAY_USER' not in relay_sql:
+              raise SystemExit(f'PLAN-03：{relay_sql_path} 缺少审计 relay 角色创建')
+          relay_start = relay_sql.find('RELAY_USER:-')
+          relay_block = relay_sql[relay_start : relay_start + 3000]
+          for forbidden in (
+              'GRANT ALL ON ALL TABLES',
+              'GRANT INSERT ON ALL TABLES',
+              'GRANT UPDATE ON ALL TABLES',
+              'GRANT DELETE ON ALL TABLES',
+              'GRANT ALL PRIVILEGES',
+          ):
+              if forbidden in relay_block:
+                  raise SystemExit(
+                      f'PLAN-03：审计 relay 角色被授予表权限（{forbidden}）——'
+                      f'它只应拥有 EXECUTE；见 {relay_sql_path}'
+                  )
+          if 'REVOKE ALL ON ALL TABLES IN SCHEMA' not in relay_block:
+              raise SystemExit(
+                  f'PLAN-03：{relay_sql_path} 的 relay 角色块必须显式收回表权限'
+              )
+      # PLAN-03 P4b A3：权威写入必须**与本地审计同事务入队**，否则主库审计仍有窗口。
+      snmp_api_sql = Path('Plugins/snmpWatcher/scripts/sql/api.postgres.sql').read_text(
+          encoding='utf-8'
+      )
+      for event_type in (
+          'snmp.runner_config.upserted',
+          'snmp.oid_library.created',
+          'snmp.device_config.upserted',
+          'snmp.monitor_items.replaced',
+          'snmp.device.deleted',
+      ):
+          marker = f"'{event_type}', "
+          if snmp_api_sql.count(marker) < 2:
+              raise SystemExit(
+                  f'PLAN-03 A3：{event_type} 必须同时写本地审计**并**入队 outbox '
+                  f'（当前 {snmp_api_sql.count(marker)} 次，期望 >=2）'
+              )
+      # PLAN-03 §10 M1/M2：审计迁移期间**两版写入函数必须并存**。
+      # 旧 6 参版本仍被 5 处 SNMP 写入使用，删掉会打断在线写入；新版本承载展示字段。
+      contract_text = Path(
+          'scripts/sql/common/database-api-contracts.postgres.sql'
+      ).read_text(encoding='utf-8')
+      for signature in (
+          'FUNCTION audit.append_audit_event(',
+          'FUNCTION audit.append_audit_event_v2(',
+      ):
+          if signature not in contract_text:
+              raise SystemExit(f'PLAN-03 §10：缺少 {signature} —— 两版必须并存')
+      for column in (
+          'level',
+          'source',
+          'source_name',
+          'summary',
+          'ip',
+          'fingerprint',
+          'related_resource',
+      ):
+          if f'ADD COLUMN IF NOT EXISTS {column} ' not in contract_text:
+              raise SystemExit(f'PLAN-03 §10 M1：audit_event 缺少展示字段 {column}')
+      # PLAN-03 §10 部署级回归断言（v1.12 两个错误 CI 当年都抓不到）：
+      #
+      # ① `init.postgres.sh` 里 `run_owner_contracts` 在**日期化迁移之后**执行，
+      #    所以 `api.postgres.sql` 若把 `insert_audit_log` 写回旧实现（INSERT INTO
+      #    data.audit_logs），迁移把该表变成视图后，**每次审计写入都会失败**。
+      # ② `audit_logs` 属于 `data` schema，迁移里若写成 `public.`，重命名会被静默跳过
+      #    而视图照建成功 —— 应用仍写旧表，审计页永远空白。
+      api_sql_text = Path('scripts/sql/api.postgres.sql').read_text(encoding='utf-8')
+      if 'INSERT INTO data.audit_logs' in api_sql_text:
+          raise SystemExit(
+              'PLAN-03 §10：api.insert_audit_log 不得再直接写 data.audit_logs'
+              '（迁移后该名字是视图，旧函数会导致审计写入全部失败）',
+          )
+      audit_migration = Path(
+          'scripts/sql/20261014_audit_logs_view.postgres.sql'
+      ).read_text(encoding='utf-8')
+      for wrong_scope in ('public.audit_logs', "table_schema = 'public'"):
+          if wrong_scope in audit_migration:
+              raise SystemExit(
+                  f'PLAN-03 §10：审计视图迁移的 schema 必须是 data，不得出现 {wrong_scope}',
+              )
+      for required_scope in ('data.audit_logs', 'data.audit_logs_legacy', "table_schema = 'data'"):
+          if required_scope not in audit_migration:
+              raise SystemExit(f'PLAN-03 §10：审计视图迁移缺少 {required_scope}')
+      # PLAN-03 §10：`api.insert_audit_log` 在**两处**定义——契约文件（最后执行，权威）
+      # 与审计视图迁移（rename 后立刻生效，用于消除"改名到契约应用之间"的写入窗口）。
+      # 两份实现若漂移，就会重现 v1.12：某次部署用旧实现写 `data.audit_logs`（视图）→ 写入全挂。
+      # 故断言：**去掉注释与空白后，两段函数体必须完全一致**。
+      def _audit_fn_body(text: str) -> str:
+          start = text.find('FUNCTION api.insert_audit_log(')
+          if start < 0:
+              return ''
+          body_start = text.find('AS $$', start)
+          body_end = text.find('$$;', body_start)
+          if body_start < 0 or body_end < 0:
+              return ''
+          body = re.sub(r'--[^\n]*', '', text[body_start:body_end])
+          return re.sub(r'\s+', ' ', body).strip()
+
+      contract_fn = _audit_fn_body(api_sql_text)
+      migration_fn = _audit_fn_body(audit_migration)
+      if not contract_fn or not migration_fn:
+          raise SystemExit('PLAN-03 §10：未能在契约或迁移中找到 api.insert_audit_log 的函数体')
+      if contract_fn != migration_fn:
+          raise SystemExit(
+              'PLAN-03 §10：api.insert_audit_log 在两处定义不一致（去注释后仍不同）——'
+              '这会让某次部署用旧实现写视图，导致审计写入全部失败',
+          )
+      # FIX-31：`conf.yml` 的 `identityExecutor.allowedUsers` 必须被真正消费。
+      # 历史缺陷：该键只被解析、从不读取——真实生效值是模板里硬编码的数组，改配置毫无效果。
+      # 现方案：preflight 读取该块状列表，并与模板做**集合等价断言**（模板仍是结构来源）。
+      if 'config_section_block_list()' not in lib_source:
+          raise SystemExit('FIX-31：lib.sh 必须提供 config_section_block_list（块状列表读取）')
+      if 'config_section_block_list identityExecutor allowedUsers' not in preflight_source:
+          raise SystemExit('FIX-31：preflight 必须读取 conf.yml 的 identityExecutor.allowedUsers')
+      if 'conf.yml 与模板的 allowedUsers 不一致' not in preflight_source:
+          raise SystemExit('FIX-31：conf.yml 与模板的 allowedUsers 必须做集合等价断言')
+      # 这里按 POSIX 语义解析并核对最终落点，同时确认发布包会带上 scripts/。
+      common_contract_target = 'scripts/sql/common/database-api-contracts.postgres.sql'
+      executor_init_scripts = sorted(Path('Plugins').glob('*/scripts/sql/init.postgres.sh'))
+      if len(executor_init_scripts) != 4:
+          raise SystemExit(
+              f'执行面库 init 脚本必须为 4 个（实际 {len(executor_init_scripts)}）：'
+              'IdentityExecutor / StorageExecutor / SNMP-Executor / IDCL-Executor'
+          )
+      for executor_init in executor_init_scripts:
+          init_source = executor_init.read_text(encoding='utf-8')
+          contract_match = re.search(
+              r'COMMON_CONTRACT="\$SCHEMA_DIR/([^"]+)"', init_source
+          )
+          if contract_match is None:
+              raise SystemExit(f'{executor_init} 未定义 COMMON_CONTRACT')
+          resolved = posixpath.normpath(
+              posixpath.join(executor_init.parent.as_posix(), contract_match.group(1))
+          )
+          if resolved != common_contract_target:
+              raise SystemExit(
+                  f'{executor_init} 的 COMMON_CONTRACT 解析为 {resolved}，'
+                  f'应为 {common_contract_target}'
+              )
+          schema_pos = init_source.find('schema.postgres.sql')
+          contract_matches = list(re.finditer(r'-f "\$COMMON_CONTRACT"', init_source))
+          contract_pos = contract_matches[-1].start() if contract_matches else -1
+          if 'run_owner_contracts' in init_source:
+              contract_pos = init_source.rfind('run_owner_contracts')
+          if 'identityExecutor' in executor_init.parts:
+              order = ('render-contract.sh" "$COMMON_CONTRACT"', '--single-transaction',
+                       'owners.psql', 'schema.postgres.sql', '-f - -f "$API_CONTRACT"',
+                       'atomic.psql', 'grants.psql', '<<<"$contract"')
+              offsets = [init_source.find(item) for item in order]
+              if min(offsets) < 0 or offsets != sorted(offsets):
+                  raise SystemExit('身份初始化须在同一事务内安装属主、结构、渲染合同、API、身份约束和权限')
+              contract_pos = offsets[4]
+          migration_pos = init_source.find('for migration in "$SCHEMA_DIR"/[0-9]*.postgres.sql')
+          order_ok = schema_pos >= 0 and contract_pos >= 0 and schema_pos < contract_pos
+          if migration_pos >= 0:
+              order_ok = order_ok and contract_pos < migration_pos
+          if not order_ok:
+              raise SystemExit(f'{executor_init} 必须按 schema → 公共合同 → 迁移顺序执行')
+      if not Path(common_contract_target).is_file():
+          raise SystemExit(f'公共 SQL 合同缺失：{common_contract_target}')
+      if 'cp -a "$RELEASE_ASSEMBLY_DIR/source/scripts/."' not in deploy_script:
+          raise SystemExit('deploy.sh 必须把 source/scripts 复制进发布包，否则执行面 init 找不到公共合同')
+      # FIX-16：安全审计上报是**唯一**豁免 JWE 信封的路径。
+      # 前端用 `navigator.sendBeacon` 发送，无法设置自定义请求头，也无法在页面卸载的极短
+      # 窗口内可靠完成异步加密；不豁免则 handler 永不执行、安全事件 100% 静默丢失。
+      # 但豁免必须同时满足两个约束，否则等于开了一个匿名写入口：
+      #   1) 豁免路径恰为 `<prefix>/security/audit`，不得放宽成前缀匹配；
+      #   2) 该端点在 catalog 中必须是 `Authenticated`（仍需会话）。
+      jwe_source = Path('RDaemon/src/security/jwe.rs').read_text(encoding='utf-8')
+      if 'AUDIT_REPORT_SUFFIX: &str = "/security/audit"' not in jwe_source:
+          raise SystemExit('FIX-16：JWE 豁免路径必须恰为 /security/audit')
+      if jwe_source.count('is_audit_report_exemption(') < 2:
+          raise SystemExit('FIX-16：必须存在豁免判定函数并在中间件里调用它')
+      if 'fn is_audit_report_exemption' not in jwe_source:
+          raise SystemExit('FIX-16：缺少豁免判定函数')
+      catalog_source = Path('RDaemon/src/security/api_catalog.rs').read_text(encoding='utf-8')
+      audit_access = re.search(
+          r'"POST",\s*"/api/v1/security/audit",.*?ApiAccess::(\w+)', catalog_source, re.S
+      )
+      if audit_access is None:
+          raise SystemExit('FIX-16：api_catalog 中找不到 security/audit 端点')
+      if audit_access.group(1) != 'Authenticated':
+          raise SystemExit(
+              'FIX-16：security/audit 豁免必须以「仍要求会话」为前提（ApiAccess::Authenticated），'
+              f'当前为 {audit_access.group(1)}'
+          )
+      security_module = Path('RDaemon/src/modules/security.rs').read_text(encoding='utf-8')
+      if 'ALLOWED_REPORT_FIELDS' not in security_module:
+          raise SystemExit('FIX-16：豁免端点必须校验固定字段集')
+      if 'MAX_REPORTS_PER_WINDOW' not in security_module:
+          raise SystemExit('FIX-16：豁免端点必须有限流')
+      # 头像使用已初始化的共享 namespace，禁止依赖不存在的每用户策略。
+      # 该命名空间必须只对 RDaemon 开放——Gateway 是录像数据面，绝不能读写用户头像。
+      storage_executor_main = Path('Plugins/storageExecutor/src/main.rs').read_text(
+          encoding='utf-8'
+      )
+      if 'AVATAR_NAMESPACE: &str = "avatar"' not in storage_executor_main:
+          raise SystemExit('头像必须使用共享 avatar 命名空间')
+      if 'buffer_avatar_upload' not in http_module:
+          raise SystemExit('头像必须在认证提前返回前读取受限请求体')
+      if 'LimitRequestBody 1323827' not in apache_tls or 'proxy-sendcl' not in apache_tls:
+          raise SystemExit('Apache HTTPS 头像代理限额或请求体缓冲缺失')
+      storage_schema = Path('Plugins/storageExecutor/scripts/sql/schema.postgres.sql').read_text(encoding='utf-8')
+      storage_api = Path('Plugins/storageExecutor/scripts/sql/api.postgres.sql').read_text(encoding='utf-8')
+      storage_initializer = Path('Plugins/storageExecutor/scripts/sql/init.postgres.sh').read_text(encoding='utf-8')
+      storage_migrations = Path('Plugins/storageExecutor/scripts/sql/MIGRATIONS.md').read_text(encoding='utf-8')
+      if '20261103_storage_avatar_retention.postgres.sql' not in storage_initializer or '20261103_storage_avatar_retention.postgres.sql' not in storage_migrations:
+          raise SystemExit('StorageExecutor migration must be executed and registered in its own ledger')
+      for marker in ("('avatar', 0)", "('avatar-default', 'avatar'", 'retention_expires_at_ms'):
+          if marker not in storage_schema:
+              raise SystemExit(f'头像与清理 schema 缺少合同：{marker}')
+      for marker in ('api.cleanup_storage_operations', 'api.tombstone_storage_operation', "'RETENTION'", "'REPAIR'", "'recording_raw', 'recording_context', 'recording_preview', 'recording_export'"):
+          if marker not in storage_api:
+              raise SystemExit(f'存储生命周期缺少合同：{marker}')
+      cleanup_source = Path('Plugins/storageExecutor/src/cleanup.rs').read_text(encoding='utf-8')
+      if 'cleanup::run(cleanup_app)' not in storage_executor_main or 'api.cleanup_storage_operations($1, 64)' not in cleanup_source:
+          raise SystemExit('StorageExecutor 必须启动有界清理 Worker')
+      for source_line in storage_executor_main.splitlines():
+          if 'Gateway' in source_line and 'avatar' in source_line.lower():
+              raise SystemExit(
+                  'UPG-01：Gateway 不得获得头像命名空间访问权：' + source_line.strip()
+              )
+      if 'Plugins/storageExecutor/config/executor.json.template' not in preflight_source:
+          raise SystemExit('FIX-12：preflight 必须从模板渲染 StorageExecutor 配置')
+      for secret_env in ('ADMS_STORAGE_EXECUTOR_HMAC_SECRET', 'ADMS_STORAGE_EXECUTOR_RECORDINGS_HMAC_SECRET'):
+          if secret_env not in preflight_source:
+              raise SystemExit(f'FIX-12：preflight 必须校验 {secret_env}')
+      # 2026-10-24：这三个执行面密钥在现行契约下**没有** CI 注入通路：
+      # write-inputs.sh 无条件拒绝任何导出的 ADMS_* 变量，sudoers 的 env_delete 又会在
+      # root 阶段剥离 ADMS_STORAGE_*/ADMS_SNMP_*。因此 preflight 必须支持缺省时自行生成，
+      # 否则全量部署会在 render_runtime_config 处必然失败（且发生在破坏性 reset 之后）。
+      for generated_secret in (
+          'ADMS_STORAGE_EXECUTOR_HMAC_SECRET',
+          'ADMS_STORAGE_EXECUTOR_RECORDINGS_HMAC_SECRET',
+          'ADMS_SNMP_EXECUTOR_HMAC_SECRET',
+      ):
+          if f'[[ -n "${{{generated_secret}:-}}" ]] ||' not in preflight_source:
+              raise SystemExit(
+                  f'执行面密钥 {generated_secret} 必须支持缺省时自动生成（CI 变量通路不可达）'
+              )
+      # FIX-12 第 2 步：SNMP 执行面必须与 StorageExecutor 同级。
+      snmp_executor = Path('Plugins/snmpWatcher/src/executor.rs').read_text(encoding='utf-8')
+      for snmp_marker in (
+          'struct SignedRequest',
+          'async fn verify_signed_request',
+          'MAX_CLOCK_SKEW_SECONDS',
+          'used_nonces',
+          'HmacSha256',
+      ):
+          if snmp_marker not in snmp_executor:
+              raise SystemExit(f'FIX-12：SNMP 执行面缺少签名/重放防护 {snmp_marker}')
+      if snmp_executor.index('verify_signed_request(&app') > snmp_executor.index(
+          'dispatch(&app, request, caller)'
+      ):
+          raise SystemExit('FIX-12：SNMP 执行面必须先验签再分发')
+      snmp_client = Path('RDaemon/src/plugin/snmp_executor.rs').read_text(encoding='utf-8')
+      for snmp_sender in ('fn sign_request', 'set_hmac_secret', 'SNMP_EXECUTOR_HMAC_SECRET'):
+          if snmp_sender not in snmp_client:
+              raise SystemExit(f'FIX-12：RDaemon SNMP 客户端缺少签名发送 {snmp_sender}')
+      if 'let mut encoded = serde_json::to_vec(request)' in snmp_client:
+          raise SystemExit('FIX-12：RDaemon 不得再向 SNMP 执行面发送未签名请求')
+      if 'ADMS_SNMP_EXECUTOR_HMAC_SECRET' not in preflight_source:
+          raise SystemExit('FIX-12：preflight 必须校验 ADMS_SNMP_EXECUTOR_HMAC_SECRET')
+      if 'Plugins/snmpWatcher/config/executor.json.template' not in preflight_source:
+          raise SystemExit('FIX-12：preflight 必须从模板渲染 SNMP 执行面配置')
+      # 两个执行面的时间窗必须同值，否则同一部署内出现两套可重放窗口。
+      if ('MAX_CLOCK_SKEW_SECONDS: i64 = 30' not in storage_executor
+              or 'MAX_CLOCK_SKEW_SECONDS: i64 = 30' not in snmp_executor):
+          raise SystemExit('FIX-12：两个执行面的时钟偏移窗口必须同为 30 秒')
+      # Gateway 不再持有 StorageExecutor 凭据；raw 唯一入口为录像插件。
+      gateway_source = Path('RDaemon/src/bin/base_connection_gateway.rs').read_text(encoding='utf-8')
+      gateway_unit = Path('.gitlab/systemd/adms-base-connection-gateway.service.template').read_text(encoding='utf-8')
+      if any(marker in gateway_source for marker in ('send_storage_request', 'StorageRequest', 'STORAGE_SOCKET_PATH')):
+          raise SystemExit('Gateway 不得直接写入 StorageExecutor')
+      if 'BASE_CONNECTION_GATEWAY_STORAGE_CREDENTIAL_PATH' in gateway_unit or 'adms-storage-client' in gateway_unit:
+          raise SystemExit('Gateway 不得持有存储凭据或加入存储调用组')
+      ingest_source = Path('Plugins/recordingsManager/src/raw_ingest.rs').read_text(encoding='utf-8')
+      for marker in ('ipc_signing::sign_envelope', 'open_raw_stream', 'read_ack'):
+          if marker not in ingest_source:
+              raise SystemExit(f'录像写入缺少签名或持久回执合同：{marker}')
+      if (
+          '"$base/ws/connection"' not in webserver
+          or 'legacy_status' in webserver
+          or '[[ "$new_status" != "401" ]]' not in webserver
+      ):
+          raise SystemExit('部署验证必须探测唯一入口的 Gateway 拒绝边界')
+      if '-g "$ADMS_GATEWAY_WEB_GROUP" -m 0750 "$GATEWAY_SOCKET_DIR"' not in deploy:
+          raise SystemExit('Gateway socket 目录必须允许 Web IPC 组遍历且禁止组写入')
+      if 'require_canonical_runtime_directory "$GATEWAY_SOCKET_DIR"' not in deploy:
+          raise SystemExit('Gateway socket 目录必须使用 /run/devicemanage 专用实体路径校验')
+      if 'require_canonical_runtime_directory()' not in script_library or '/run/devicemanage' not in script_library:
+          raise SystemExit('运行时目录校验必须限制在 /run/devicemanage 命名空间')
+      if 'chown "$deployer_user:$ADMS_RELEASE_READ_GROUP" "$ADMS_DEPLOY_ROOT"' not in preflight:
+          raise SystemExit('部署根目录必须允许运行服务经发布读取组遍历')
+      # IDCL 是正式执行面：验证构建、数据库 schema、路由和前端契约仍然存在。
+      if not Path("Plugins/idclExecutor/src/main.rs").is_file() or not Path("Plugins/idclExecutor/scripts/sql/schema.postgres.sql").is_file():
+          raise SystemExit("IDCL-Executor 构建或数据库 schema 缺失")
+      if "/idcl" not in Path("RDaemon/src/http/mod.rs").read_text(encoding="utf-8"):
+          raise SystemExit("IDCL API 路由未注册")
+      gateway_unit = Path('.gitlab/systemd/adms-base-connection-gateway.service.template').read_text(encoding='utf-8')
+      if 'ExecStartPre=+/usr/bin/install -d -o adms-gateway -g adms-gateway-web -m 0750 /run/devicemanage/gateway' not in gateway_unit:
+          raise SystemExit('Gateway systemd 单元必须在启动前以固定属主、属组和权限创建 IPC 目录')
+      if 'RuntimeDirectoryGroup=' in gateway_unit or 'set_permissions(path, std::fs::Permissions::from_mode(0o600))' not in gateway:
+          raise SystemExit('Gateway data socket 目录与 root-only lifecycle socket 权限合同缺失')
+      if (
+          'Environment=BASE_CONNECTION_GATEWAY_RELEASE_ID=__RELEASE_ID__' not in gateway_unit
+          or '-e "s|__RELEASE_ID__|${CI_COMMIT_SHA}-${CI_PIPELINE_ID}|g"' not in deploy
+      ):
+          raise SystemExit('Gateway 必须绑定不可变 Release 身份')
+      for marker in (
+          'GATEWAY_CONTROL_SOCKET_PATH: &str = "/run/devicemanage/gateway/control.sock"',
+          'tokio::try_join!',
+          'serve_lifecycle_control',
+          'is_root_lifecycle_peer(stream.peer_cred()?.uid())',
+          'fn lifecycle_control_only_accepts_root_peer()',
+          'fn lifecycle_control_request_rejects_unknown_fields()',
+          'begin_drain',
+          'status',
+          'grace_seconds',
+          'LifecycleControlRequest',
+      ):
+          if marker not in gateway:
+              raise SystemExit(f'Gateway lifecycle control contract missing: {marker}')
+      for marker in (
+          'drain_gateway_before_reset',
+          'socket_is_in_use()',
+          'os.readlink(fd_entry)',
+          'raise SystemExit(2 if permission_error else 1)',
+          '已清理上一次失败激活遗留的 stale Gateway 数据 socket',
+          '按首次部署 bootstrap 合同视为已排空',
+          '运行中的 Gateway lifecycle control socket 不可用，拒绝绕过排空',
+          'snapshot.get("protocol_version") != 1',
+          'drained.get("drained") is not True or drained.get("active_sessions") != 0',
+          'Gateway drain deadline changed during preflight',
+          'destructive cleanup was not authorized',
+          'drain_gateway_before_reset\n  bash "$SCRIPT_DIR/reset-development.sh"',
+      ):
+          if marker not in preflight:
+              raise SystemExit(f'部署必须在清理前排空 Gateway：{marker}')
+      if (
+              'ProxyPass /ws/connection unix:/run/devicemanage/gateway/gateway.sock|ws://localhost/ws/connection' not in apache_tls
+              or '/ws/base-connection' in apache_tls
+          ):
+              raise SystemExit('Apache 必须只代理唯一 WebSocket 入口')
+      if (
+          'readonly ADMS_WEB_APACHE_DEFAULT_SSL="default-ssl.conf"' not in webserver
+          or 'ADMS_A2DISSITE" "$ADMS_WEB_APACHE_DEFAULT"' not in webserver
+          or 'ADMS_A2DISSITE" "$ADMS_WEB_APACHE_DEFAULT_SSL"' not in webserver
+          or 'try_as_root runuser -u "$web_user" -- test -r "$ROOT/current/web/index.html"' not in webserver
+      ):
+          raise SystemExit('Apache 部署必须排除默认 SSL vhost，并验证 Web 用户可读取 SPA')
+      web_activation = webserver.split('configure_web_server() {', 1)[1]
+      stop_before = web_activation.index('adms_web_stop "$server"')
+      render = web_activation.index('configure_nginx')
+      if 'local server="nginx"' not in web_activation or 'return 444;' not in nginx:
+          raise SystemExit('部署必须使用 Nginx 并直接断开未授权请求')
+      start = web_activation.index('systemctl start "$server"')
+      verify = web_activation.index('! adms_web_verify_serving', start)
+      stop_after = web_activation.index('adms_web_stop "$server"', verify)
+      if not stop_before < render < start < verify < stop_after:
+          raise SystemExit('部署代理必须先关闭再配置，在启动或 HTTPS 验收失败时关闭入口')
+      if re.search(r'ADMS_A2ENSITE" "\$ADMS_WEB_APACHE_DEFAULT|ln -sf? [^\n]* /etc/nginx/sites-enabled/default', webserver):
+          raise SystemExit('部署失败路径不得启用 Debian 默认站点')
+      if (
+              '<Directory __DEPLOY_ROOT__/current/web>' not in apache_tls
+              or '<Directory __DEPLOY_ROOT__/releases/*/web>' not in apache_tls
+          ):
+              raise SystemExit('Apache 必须同时授权 current 入口和真实 Release Web 目录，避免根路径 403')
+      for unit in (
+          'adms-base-connection.service',
+          'adms-snmp-watcher.service',
+          'adms-snmp-executor.service',
+          'adms-storage-executor.service',
+          'adms-identity-executor.service',
+          'adms-notification-executor.service',
+          'adms-idcl-executor.service',
+          'adms-rdaemon.service',
+          'adms-base-connection-gateway.service',
+          'adms-snmp-audit-relay.service',
+      ):
+          if helper.count(unit) != 1:
+              raise SystemExit(f'adms-activate 固定 unit 清单异常：{unit}')
+      # FIX-27 #5：停服必须被验证为已停止，不得再用 best-effort 静默吞掉失败。
+      # 两处调用点：reset-development.sh（其后立刻删库并重置部署根目录）与
+      # adms-activate.template（用于激活、重启与回滚）。
+      reset_script = Path('.gitlab/scripts/reset-development.sh').read_text(encoding='utf-8')
+      retirement = ['legacy_check', 'service_stop', 'legacy_retire', 'deployment_cleanup', 'postgres_reset']
+      steps = [reset_script.index(f'run_section {name} ') for name in retirement]
+      retirement_sql = Path('.gitlab/scripts/retire-identity.psql').read_text(encoding='utf-8')
+      if (steps != sorted(steps) or 'retire-identity.psql' not in reset_script
+              or 'ALTER DATABASE adms_auth ALLOW_CONNECTIONS false' not in retirement_sql):
+          raise SystemExit('旧身份库必须在停服后、重置前封存')
+      if 'verify_unit_stopped' not in reset_script:
+          raise SystemExit('FIX-27：reset-development.sh 必须验证单元已停止')
+      if 'verify_unit_stopped "$unit"' not in reset_script:
+          raise SystemExit('FIX-27：reset-development.sh 的停服循环必须逐单元校验')
+      if '单元在 10 秒内未停止，拒绝继续重置' not in reset_script:
+          raise SystemExit('FIX-27：reset-development.sh 停服未达成必须 fail-closed')
+      if 'verify_unit_stopped' not in helper:
+          raise SystemExit('FIX-27：adms-activate 必须验证单元已停止')
+      if 'verify_unit_stopped "$unit"' not in helper:
+          raise SystemExit('FIX-27：adms-activate 的 stop_units 必须逐单元校验')
+      if '单元在 10 秒内未停止，拒绝继续激活/回滚' not in helper:
+          raise SystemExit('FIX-27：adms-activate 停服未达成必须 fail-closed')
+      for stop_script, stop_name in ((reset_script, 'reset-development.sh'), (helper, 'adms-activate')):
+          if 'systemctl is-active --quiet "$unit"' not in stop_script:
+              raise SystemExit(f'FIX-27：{stop_name} 的停服校验必须用 is-active 口径')
+      PY
+    - python3 .gitlab/scripts/activation-manifest.py self-test
+    - |
+      bash -o pipefail <<'BASH'
+      set -euo pipefail
+      source .gitlab/scripts/lib.sh
+      marker="$(mktemp)"
+      rm -f -- "$marker"
+      failing_section() {
+        false
+        : >"$marker"
+      }
+      set +e
+      run_section negative_failure "验证 section 首个错误立即阻断" failing_section
+      status=$?
+      set -e
+      [[ "$status" -ne 0 ]] || {
+        echo "run_section 错误返回成功" >&2
+        exit 1
+      }
+      [[ ! -e "$marker" ]] || {
+        echo "run_section 在失败后继续执行" >&2
+        exit 1
+      }
+      BASH
+    - |
+      sed -e 's|__DEPLOY_ROOT__|/opt/build|g' -e 's|__SERVICE_START_ATTEMPTS__|2|g' \
+        .gitlab/scripts/adms-activate.template > .ci-logs/adms-activate.rendered
+      command -v runuser
+      set -o pipefail
+      for script in .gitlab/scripts/*.sh .gitlab/scripts/browser-fixture/*.sh .ci-logs/adms-activate.rendered Plugins/identityExecutor/scripts/sql/*.sh scripts/database/*.sh scripts/sql/init.postgres.sh; do
+        bash -n "$script" || exit 1
+      done 2>&1 | tee .ci-logs/verify-ci.log
+
+verify:database:
+  cache: *rust_cache
+  extends:
+    - .verify_contract
+    - .verify_rules
+  stage: verify
+  script:
+    - bash -o pipefail -c 'bash .gitlab/scripts/verify.sh database 2>&1 | tee .ci-logs/verify-database.log'
+
+verify:rdaemon:
+  cache: *rust_cache
+  artifacts:
+    when: always
+    expire_in: 3 days
+    paths:
+      - .ci-logs/
+      - .ci-browser-bin/
+  extends:
+    - .verify_contract
+    - .verify_rules
+  stage: verify
+  script:
+    - bash -o pipefail -c 'bash .gitlab/scripts/verify.sh rdaemon 2>&1 | tee .ci-logs/verify-rdaemon.log'
+
+verify:plugins:
+  cache: *rust_cache
+  extends:
+    - .verify_contract
+    - .verify_rules
+  stage: verify
+  # 先通过源码质量门禁，再进行昂贵的内置媒体工具编译；所有门禁仍必须成功。
+  needs:
+    - job: "verify:database"
+      artifacts: false
+    - job: "verify:ci"
+      artifacts: false
+    - job: "verify:rdaemon"
+      artifacts: false
+    - job: "verify:browser"
+      artifacts: false
+  script:
+    - bash -o pipefail -c 'bash .gitlab/scripts/verify.sh plugins 2>&1 | tee .ci-logs/verify-plugins.log'
+
+verify:frontend:
+  cache: *node_cache
+  timeout: 1h
+  extends:
+    - .verify_contract
+    - .verify_rules
+  stage: verify
+  script:
+    - bash -o pipefail -c 'bash .gitlab/scripts/verify.sh frontend 2>&1 | tee .ci-logs/verify-frontend.log'
+
+  artifacts:
+    when: always
+    expire_in: 3 days
+    paths:
+      - .ci-logs/
+      - Web/dist/
+
+verify:browser:
+  extends:
+    - .verify_contract
+    - .verify_rules
+  stage: verify
+  timeout: 2h
+  cache:
+    - *node_cache
+    - key:
+        prefix: "browser-$CI_PROJECT_ID-$CI_RUNNER_ID-$CI_COMMIT_REF_PROTECTED"
+        files:
+          - .gitlab/toolchains/browser-linux-x64.json
+      paths: [.cache/ci-deps/browser/*.archive]
+      when: always
+    - key:
+        prefix: "browser-libs-$CI_PROJECT_ID-$CI_RUNNER_ID-$CI_COMMIT_REF_PROTECTED"
+        files:
+          - .gitlab/toolchains/browser-debian12-amd64.json
+      paths: [.cache/ci-deps/browser-libs/*.archive]
+      when: always
+  needs:
+    - job: "verify:frontend"
+      artifacts: true
+    - job: "verify:rdaemon"
+      artifacts: true
+  script:
+    - bash -o pipefail -c 'bash .gitlab/scripts/verify.sh browser 2>&1 | tee .ci-logs/verify-browser.log'
+
+# 按需产生候选差异；不写远端、不触发部署，应用候选后仍须重新跑普通 MR 门禁。
+tooling:refresh-dependencies:
+  extends: .verify_contract
+  stage: verify
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+      allow_failure: true
+    - when: never
+  script:
+    - bash .gitlab/scripts/refresh-dependencies.sh
+
+verify:contracts:ci:
+  extends:
+    - .verify_contract
+    - .verify_rules
+  stage: verify
+  script:
+    - python3 .gitlab/scripts/ci.py contracts ci
+
+verify:contracts:idcl:
+  extends:
+    - .verify_contract
+    - .verify_rules
+  stage: verify
+  script:
+    - python3 .gitlab/scripts/ci.py contracts idcl
+
+verify:contracts:permissions:
+  extends:
+    - .verify_contract
+    - .verify_rules
+  stage: verify
+  script:
+    - python3 .gitlab/scripts/ci.py contracts permissions
+
+verify:contracts:deployment:
+  extends:
+    - .verify_contract
+    - .verify_rules
+  stage: verify
+  script:
+    - python3 .gitlab/scripts/ci.py contracts deployment

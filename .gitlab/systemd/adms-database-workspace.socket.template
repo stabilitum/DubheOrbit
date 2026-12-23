@@ -1,0 +1,14 @@
+[Unit]
+Description=ADMS 数据库标签会话入口
+
+[Socket]
+ListenStream=/run/devicemanage/database-workspace.sock
+SocketUser=adms-rdaemon
+SocketGroup=adms-rdaemon
+SocketMode=0600
+Accept=yes
+MaxConnections=64
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

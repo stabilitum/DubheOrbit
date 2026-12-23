@@ -1,0 +1,286 @@
+#!/bin/sh
+set -eu
+
+MODE="${1:-describe}"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+PLUGIN_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+CONFIG_PATH="${BASE_CONNECTION_CONFIG_PATH:-$PLUGIN_DIR/config/plugin.yml}"
+RUNTIME_DIR="${BASE_CONNECTION_RUNTIME_DIR:-$PLUGIN_DIR/runtime}"
+SOCKET_PATH="${BASE_CONNECTION_SOCKET_PATH:-/run/devicemanage/guacd/guacd.sock}"
+SOCKET_GROUP="${BASE_CONNECTION_SOCKET_GROUP:-adms-gateway-guacd}"
+LOG_LEVEL="${BASE_CONNECTION_LOG_LEVEL:-info}"
+GUACD_EXECUTABLE="${BASE_CONNECTION_GUACD_EXECUTABLE:-./bin/guacd}"
+STARTUP_TIMEOUT_MS="${BASE_CONNECTION_STARTUP_TIMEOUT_MS:-15000}"
+PID_FILE="$RUNTIME_DIR/base-connection.pid"
+LOG_FILE="$RUNTIME_DIR/base-connection.log"
+CONTRACT_VERSION=2
+GUACD_COMMAND=""
+
+json_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+is_absolute_path() {
+  case "$1" in
+    /*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+valid_log_level() {
+  case "$LOG_LEVEL" in
+    trace|debug|info|warning|error) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+read_pid_value() {
+  if test -f "$PID_FILE"; then
+    pid_value="$(sed -n '1p' "$PID_FILE" 2>/dev/null || true)"
+    case "$pid_value" in
+      ''|*[!0-9]*) return 1 ;;
+      *) printf '%s' "$pid_value"; return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+is_running() {
+  running_pid_value="$(read_pid_value 2>/dev/null || true)"
+  test -n "$running_pid_value" && kill -0 "$running_pid_value" 2>/dev/null
+}
+
+cleanup_stale_pid() {
+  if test -f "$PID_FILE" && ! is_running; then
+    rm -f "$PID_FILE"
+  fi
+}
+
+socket_ready() {
+  test -S "$SOCKET_PATH"
+}
+
+secure_socket_for_gateway() {
+  socket_ready || fail_status "guacd socket is not ready: $SOCKET_PATH"
+  getent group "$SOCKET_GROUP" >/dev/null 2>&1 ||
+    fail_status "guacd socket group does not exist: $SOCKET_GROUP"
+  chgrp "$SOCKET_GROUP" "$SOCKET_PATH" ||
+    fail_status "cannot assign guacd socket group: $SOCKET_GROUP"
+  chmod 0660 "$SOCKET_PATH" || fail_status "cannot restrict guacd socket permissions"
+}
+
+secure_socket_parent_for_gateway() {
+  socket_dir="$(dirname "$SOCKET_PATH")"
+  getent group "$SOCKET_GROUP" >/dev/null 2>&1 ||
+    fail_status "guacd socket group does not exist: $SOCKET_GROUP"
+  chgrp "$SOCKET_GROUP" "$socket_dir" ||
+    fail_status "cannot assign guacd socket directory group: $SOCKET_GROUP"
+  chmod 0750 "$socket_dir" ||
+    fail_status "cannot restrict guacd socket directory permissions"
+}
+
+json_status() {
+  status="$1"
+  health="$2"
+  message="$(json_escape "$3")"
+  pid="null"
+  if is_running; then
+    running_pid="$(read_pid_value 2>/dev/null || true)"
+    case "$running_pid" in
+      ''|*[!0-9]*) pid="null" ;;
+      *) pid="$running_pid" ;;
+    esac
+  fi
+  socket_ready_value=false
+  if socket_ready; then socket_ready_value=true; fi
+  timestamp="$(date +%s)"
+  printf '{"schemaVersion":1,"contractVersion":%s,"plugin":"base-connection","command":"%s","status":"%s","pid":%s,"health":"%s","socketReady":%s,"socketPath":"%s","runtimeDir":"%s","message":"%s","timestamp":%s}\n' \
+    "$CONTRACT_VERSION" "$MODE" "$status" "$pid" "$health" "$socket_ready_value" "$(json_escape "$SOCKET_PATH")" "$(json_escape "$RUNTIME_DIR")" "$message" "$timestamp"
+}
+
+fail_status() {
+  json_status FAILED ERROR "$1"
+  exit "${2:-1}"
+}
+
+remove_socket_if_safe() {
+  if test ! -e "$SOCKET_PATH"; then
+    return 0
+  fi
+  if test -S "$SOCKET_PATH"; then
+    rm -f "$SOCKET_PATH"
+    return 0
+  fi
+  fail_status "refusing to remove non-socket path: $SOCKET_PATH"
+}
+
+resolve_guacd_command() {
+  if is_absolute_path "$GUACD_EXECUTABLE"; then
+    GUACD_COMMAND="$GUACD_EXECUTABLE"
+  else
+    case "$GUACD_EXECUTABLE" in
+      */*) GUACD_COMMAND="$PLUGIN_DIR/$GUACD_EXECUTABLE" ;;
+      *) GUACD_COMMAND="$(command -v "$GUACD_EXECUTABLE" 2>/dev/null || true)" ;;
+    esac
+  fi
+}
+
+validate_contract() {
+  is_absolute_path "$CONFIG_PATH" || fail_status "BASE_CONNECTION_CONFIG_PATH must be absolute: $CONFIG_PATH"
+  is_absolute_path "$RUNTIME_DIR" || fail_status "BASE_CONNECTION_RUNTIME_DIR must be absolute: $RUNTIME_DIR"
+  is_absolute_path "$SOCKET_PATH" || fail_status "BASE_CONNECTION_SOCKET_PATH must be absolute: $SOCKET_PATH"
+  case "$SOCKET_PATH" in
+    /run/devicemanage/guacd/*) ;;
+    *) fail_status "BASE_CONNECTION_SOCKET_PATH must stay under /run/devicemanage/guacd: $SOCKET_PATH" ;;
+  esac
+  test -f "$CONFIG_PATH" || fail_status "config file not found: $CONFIG_PATH"
+  valid_log_level || fail_status "invalid log level: $LOG_LEVEL"
+  resolve_guacd_command
+  mkdir -p "$RUNTIME_DIR"
+  socket_dir="$(dirname "$SOCKET_PATH")"
+  mkdir -p "$socket_dir"
+  test -d "$socket_dir" || fail_status "socket directory is not available: $socket_dir"
+  secure_socket_parent_for_gateway
+  test ! -d "$SOCKET_PATH" || fail_status "socket path points to a directory: $SOCKET_PATH"
+}
+
+require_guacd_executable() {
+  test -n "$GUACD_COMMAND" || fail_status "guacd executable not found: $GUACD_EXECUTABLE"
+  test -x "$GUACD_COMMAND" || fail_status "guacd executable is not executable: $GUACD_COMMAND"
+}
+
+append_path_if_dir() {
+  current="$1"
+  candidate="$2"
+  if test -d "$candidate"; then
+    if test -n "$current"; then printf '%s:%s' "$current" "$candidate"; else printf '%s' "$candidate"; fi
+  else
+    printf '%s' "$current"
+  fi
+}
+
+build_protocol_library_path() {
+  current="${1:-}"
+  guacd_dir="$(CDPATH= cd -- "$(dirname "$GUACD_COMMAND")" 2>/dev/null && pwd || true)"
+  build_root=""
+  for candidate in "$PLUGIN_DIR" "$guacd_dir/.." "$guacd_dir/../.."; do
+    resolved="$(CDPATH= cd -- "$candidate" 2>/dev/null && pwd || true)"
+    if test -n "$resolved" && test -d "$resolved/src/protocols"; then
+      build_root="$resolved"
+      break
+    fi
+  done
+  if test -n "$build_root" && test -d "$build_root/src/protocols"; then
+    current="$build_root/freerdp-runtime/lib${current:+:$current}"
+    current="$(append_path_if_dir "$current" "$build_root/src/libguac/.libs")"
+    current="$(append_path_if_dir "$current" "$build_root/src/common/.libs")"
+    current="$(append_path_if_dir "$current" "$build_root/src/common-ssh/.libs")"
+    current="$(append_path_if_dir "$current" "$build_root/src/terminal/.libs")"
+    current="$(append_path_if_dir "$current" "$build_root/src/protocols/ssh/.libs")"
+    current="$(append_path_if_dir "$current" "$build_root/src/protocols/rdp/.libs")"
+    current="$(append_path_if_dir "$current" "$build_root/src/protocols/vnc/.libs")"
+    current="$(append_path_if_dir "$current" "$build_root/src/protocols/telnet/.libs")"
+  fi
+  printf '%s' "$current"
+}
+
+prepare_guacd_runtime_environment() {
+  if test ! -r /usr/lib/x86_64-linux-gnu/krb5/plugins/preauth/pkinit.so && test -r "$PLUGIN_DIR/freerdp-runtime/lib/pkinit.so"; then
+    profile="$(mktemp "$RUNTIME_DIR/krb5-profile.XXXXXX")"
+    printf '[plugins]\n clpreauth = {\n  module = pkinit:%s\n }\n' "$PLUGIN_DIR/freerdp-runtime/lib/pkinit.so" > "$profile"
+    mv -f "$profile" "$RUNTIME_DIR/krb5-pkinit.conf"
+    export KRB5_CONFIG="${KRB5_CONFIG:-/etc/krb5.conf}:$RUNTIME_DIR/krb5-pkinit.conf"
+  fi
+  export LANG="${LANG:-C.UTF-8}"
+  export LC_ALL="${LC_ALL:-C.UTF-8}"
+  export LC_CTYPE="${LC_CTYPE:-C.UTF-8}"
+  runtime_library_path="$(build_protocol_library_path "${LD_LIBRARY_PATH:-}")"
+  if test -n "$runtime_library_path"; then export LD_LIBRARY_PATH="$runtime_library_path"; fi
+  runtime_ltdl_path="$(build_protocol_library_path "${LTDL_LIBRARY_PATH:-}")"
+  if test -n "$runtime_ltdl_path"; then export LTDL_LIBRARY_PATH="$runtime_ltdl_path"; fi
+}
+
+wait_for_socket() {
+  timeout_ms="$1"
+  i=0
+  max_loops=$((timeout_ms / 100))
+  if test "$max_loops" -lt 1; then max_loops=1; fi
+  while test "$i" -lt "$max_loops"; do
+    if ! is_running; then return 2; fi
+    if socket_ready; then return 0; fi
+    i=$((i + 1))
+    sleep 0.1
+  done
+  return 1
+}
+
+validate_contract
+cleanup_stale_pid
+
+case "$MODE" in
+  describe)
+    json_status DESCRIBED OK "daemon-managed guacd unix socket runner"
+    ;;
+  validate)
+    require_guacd_executable
+    prepare_guacd_runtime_environment
+    json_status VALID OK "validation ok"
+    ;;
+  start)
+    require_guacd_executable
+    if is_running && socket_ready; then json_status RUNNING OK "already running"; exit 0; fi
+    if is_running && ! socket_ready; then fail_status "guacd process is running but socket is not ready: $SOCKET_PATH"; fi
+    remove_socket_if_safe
+    prepare_guacd_runtime_environment
+    {
+      printf '[base-connection-runner] contractVersion=%s\n' "$CONTRACT_VERSION"
+      printf '[base-connection-runner] config=%s\n' "$CONFIG_PATH"
+      printf '[base-connection-runner] runtime=%s\n' "$RUNTIME_DIR"
+      printf '[base-connection-runner] socket=%s\n' "$SOCKET_PATH"
+      printf '[base-connection-runner] guacd=%s\n' "$GUACD_COMMAND"
+      printf '[base-connection-runner] LD_LIBRARY_PATH=%s\n' "${LD_LIBRARY_PATH:-}"
+      printf '[base-connection-runner] LTDL_LIBRARY_PATH=%s\n' "${LTDL_LIBRARY_PATH:-}"
+      printf '[base-connection-runner] GUACD_DAEMON_SOCKET_ROOT=%s\n' "$(dirname "$SOCKET_PATH")"
+      printf '[base-connection-runner] GUACD_DAEMON_BACKLOG=%s\n' "${BASE_CONNECTION_GUACD_BACKLOG:-64}"
+      printf '[base-connection-runner] LANG=%s LC_ALL=%s LC_CTYPE=%s\n' "${LANG:-}" "${LC_ALL:-}" "${LC_CTYPE:-}"
+    } >>"$LOG_FILE" 2>&1
+    GUACD_DAEMON_SOCKET_ROOT="$(dirname "$SOCKET_PATH")"
+    export GUACD_DAEMON_SOCKET_ROOT
+    GUACD_DAEMON_BACKLOG="${BASE_CONNECTION_GUACD_BACKLOG:-64}"
+    export GUACD_DAEMON_BACKLOG
+    nohup "$GUACD_COMMAND" -U "$SOCKET_PATH" -f -L "$LOG_LEVEL" >>"$LOG_FILE" 2>&1 &
+    echo "$!" > "$PID_FILE"
+    if wait_for_socket "$STARTUP_TIMEOUT_MS"; then
+      secure_socket_for_gateway
+      json_status RUNNING OK "started"
+      exit 0
+    fi
+    rc="$?"
+    if test "$rc" = "2"; then fail_status "guacd exited before unix socket became ready; see $LOG_FILE"; fi
+    fail_status "timed out waiting for unix socket $SOCKET_PATH; see $LOG_FILE"
+    ;;
+  stop)
+    if is_running; then
+      pid="$(read_pid_value)"
+      kill "$pid" 2>/dev/null || true
+      i=0
+      while kill -0 "$pid" 2>/dev/null && test "$i" -lt 50; do i=$((i + 1)); sleep 0.1; done
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+    remove_socket_if_safe
+    json_status STOPPED OK "stopped"
+    ;;
+  status)
+    if is_running && socket_ready; then json_status RUNNING OK "running"; exit 0; fi
+    if is_running; then json_status DEGRADED WARN "process running but socket not ready"; exit 1; fi
+    json_status STOPPED WARN "stopped"; exit 1
+    ;;
+  reload)
+    if is_running && socket_ready; then json_status RUNNING OK "reload accepted; existing guacd sessions remain untouched"; exit 0; fi
+    "$0" start
+    ;;
+  *)
+    fail_status "unsupported command: $MODE" 2
+    ;;
+esac

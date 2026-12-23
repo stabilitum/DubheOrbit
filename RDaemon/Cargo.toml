@@ -1,0 +1,91 @@
+[package]
+name = "ADMS_RDaemon"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.97"
+description = "Rust backend control plane for ADMS-V1"
+
+[features]
+iam-benchmark = []
+
+[lib]
+name = "adms_rdaemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "base-connection-gateway"
+path = "src/bin/base_connection_gateway.rs"
+
+[[bin]]
+name = "storage-executor"
+path = "../Plugins/storageExecutor/src/main.rs"
+
+[[bin]]
+name = "recordings-manager"
+path = "../Plugins/recordingsManager/src/main.rs"
+
+[[bin]]
+name = "snmp-executor"
+path = "../Plugins/snmpWatcher/src/executor.rs"
+
+# PLAN-03 P4b 方案 A：SNMP 双库审计 relay（A1 空壳阶段只领取并释放）。
+[[bin]]
+name = "snmp-audit-relay"
+path = "../Plugins/snmpWatcher/src/audit_relay.rs"
+
+[[bin]]
+name = "identity-executor"
+path = "../Plugins/identityExecutor/src/main.rs"
+
+[[bin]]
+name = "notification-executor"
+path = "../Plugins/notificationExecutor/src/main.rs"
+
+[[bin]]
+name = "idcl-executor"
+path = "../Plugins/idclExecutor/src/main.rs"
+
+[[bin]]
+name = "agent-container"
+path = "../Plugins/agentContainer/src/main.rs"
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+argon2 = { version = "0.5", features = ["std"] }
+axum = { version = "0.8", features = ["macros", "multipart", "ws"] }
+base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+hkdf = "0.12"
+josekit = "0.10.3"
+openssl = "0.10.81"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
+deadpool-redis = "0.23.0"
+hmac = "0.12"
+rand_core = { version = "0.6", features = ["getrandom"] }
+regex = "1"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "macros", "time", "uuid"] }
+thiserror = "2"
+time = { version = "0.3", features = ["serde-human-readable"] }
+tokio = { version = "1", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync"] }
+tower-http = { version = "0.6", features = ["cors", "timeout", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+# Used only for graceful SIGTERM of supervised plugin worker processes on Unix; tokio's own
+# process kill sends SIGKILL, which skips the worker's clean-shutdown path.
+libc = "0.2"
+
+[dev-dependencies]
+# 路由单元测试使用现有 tokio 测试运行时。
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
+# 仅供单元测试通过 `ServiceExt::oneshot` 在进程内驱动 Router，无需启动 TCP 服务。
+tower = { version = "0.5", features = ["util"] }

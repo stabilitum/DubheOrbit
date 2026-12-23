@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# 这是 root-owned 的受限激活助手。它不接受命令、unit、数据库或任意目标路径；唯一
+# 可变参数是经过严格清单校验的 Release 内 activation-manifest.env。部署调用者即使
+# 被错误授予本程序的 sudo 权限，也只能启停固定的 ADMS 服务并激活一个完整 Release。
+
+readonly DEPLOY_ROOT="__DEPLOY_ROOT__"
+readonly RELEASES_ROOT="$DEPLOY_ROOT/releases"
+readonly CURRENT_LINK="$DEPLOY_ROOT/current"
+readonly AUDIT_LOG="/var/log/adms-activation.log"
+readonly SNMP_SOCKET_DIR="/run/devicemanage/snmp-watcher"
+readonly SERVICE_START_ATTEMPTS=__SERVICE_START_ATTEMPTS__
+readonly MANIFEST_VALIDATOR="/usr/lib/adms-admin/activation-manifest.py"
+readonly -a UNITS=(
+  adms-extra-connection.socket adms-database-workspace.socket adms-device-probe.service
+  adms-base-connection.service
+  adms-snmp-watcher.service
+  adms-snmp-executor.service
+  adms-storage-executor.service
+  adms-identity-executor.service
+  adms-notification-executor.service
+  adms-idcl-executor.service
+  adms-recordings-manager.service
+  adms-rdaemon.service
+  adms-base-connection-gateway.service
+  adms-snmp-audit-relay.service
+)
+readonly -a DEVELOPMENT_ROOT_ENTRIES=(
+  current releases .adms-ci web daemon Plugins source scripts run data config logs
+)
+readonly -a DEVELOPMENT_SHARED_ENTRIES=(
+  conf.yml runtime plugin-config storage-executor jwe logs .auth-bootstrap-password .identity-executor-db-password .auth-executor-db-password .storage-executor-db-password .snmp-executor-db-password .idcl-executor-db-password
+)
+
+die() {
+  printf '[adms-activate][error] %s\n' "$*" >&2
+  exit 1
+}
+
+require_root() {
+  [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "adms-activate 必须以 root 运行"
+}
+
+load_manifest() {
+  local manifest="$1"
+  local manifest_dir release_name
+  manifest_dir="$(dirname -- "$manifest")"
+  [[ "$(dirname -- "$manifest_dir")" == "$RELEASES_ROOT" ]] || die "拒绝 Release 根目录外的清单：$manifest"
+  release_name="$(basename -- "$manifest_dir")"
+  [[ "$release_name" =~ ^[0-9a-f]{40}-[0-9]+$ ]] || die "Release 名称非法：$release_name"
+  [[ "$manifest" == "$manifest_dir/activation-manifest.env" ]] || die "激活清单名称非法"
+  [[ -f "$manifest" && ! -L "$manifest" ]] || die "激活清单必须是普通文件：$manifest"
+  [[ "$(readlink -f -- "$manifest")" == "$manifest" ]] || die "激活清单含符号链接路径段：$manifest"
+  [[ -x "$MANIFEST_VALIDATOR" ]] || die "ActivationManifest 验证器不存在"
+  "$MANIFEST_VALIDATOR" validate --release-dir "$manifest_dir" --require-root-owned ||
+    die "ActivationManifest 验证失败"
+  readonly RELEASE_DIR="$manifest_dir"
+  readonly ACTIVATION_COMMIT_SHA="${release_name%-*}"
+  readonly ACTIVATION_PIPELINE_ID="${release_name##*-}"
+}
+
+audit() {
+  [[ -d "$(dirname -- "$AUDIT_LOG")" && ! -L "$(dirname -- "$AUDIT_LOG")" ]] ||
+    die "激活审计目录不安全"
+  [[ ! -e "$AUDIT_LOG" || -f "$AUDIT_LOG" && ! -L "$AUDIT_LOG" ]] ||
+    die "激活审计日志不是安全普通文件"
+  touch "$AUDIT_LOG"
+  chown root:root "$AUDIT_LOG"
+  chmod 0600 "$AUDIT_LOG"
+  printf '%s action=%s commit=%s pipeline=%s caller=%s\n' \
+    "$(date --iso-8601=seconds)" "$1" "${ACTIVATION_COMMIT_SHA:-none}" \
+    "${ACTIVATION_PIPELINE_ID:-none}" "${SUDO_USER:-root}" >>"$AUDIT_LOG"
+}
+
+# 轮询确认 systemd 单元已停止；超时仍为 active 即 fail-closed（FIX-27 复核 #5）。
+# 判定口径与 deploy.sh/webserver.sh 一致。
+verify_unit_stopped() {
+  local unit="$1"
+  local attempt
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if ! systemctl is-active --quiet "$unit" 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  die "单元在 10 秒内未停止，拒绝继续激活/回滚：$unit"
+}
+
+stop_units() {
+  local unit
+  # FIX-27 复核 #5：此前是 `systemctl stop "$unit" || true`——停止失败被静默吞掉。
+  # 本函数用于**激活、重启与回滚**路径，若旧进程仍在运行，新版本会与旧进程同时持有
+  # 运行时目录、Unix socket 与数据库连接，导致激活结果不可预期。
+  # 现在：停止动作本身允许"无此单元/已停止"而不报错，但最终状态必须被验证为已停止。
+  for unit in "${UNITS[@]}"; do
+    systemctl stop "$unit" || true
+    verify_unit_stopped "$unit"
+  done
+}
+
+require_deploy_root() {
+  [[ -d "$DEPLOY_ROOT" && ! -L "$DEPLOY_ROOT" ]] || die "部署根目录必须是实体目录"
+  [[ "$(readlink -f -- "$DEPLOY_ROOT")" == "$DEPLOY_ROOT" ]] ||
+    die "部署根目录含符号链接路径段"
+}
+
+purge_fixed_entry() {
+  local target="$1"
+  local allowed_parent="$2"
+  local label="$3"
+  case "$target" in
+    "${allowed_parent%/}"/*) ;;
+    *) die "拒绝清理固定范围外的路径：$target" ;;
+  esac
+  [[ -e "$target" || -L "$target" ]] || return 0
+  local before_count
+  if [[ -d "$target" && ! -L "$target" ]]; then
+    before_count="$(find "$target" -xdev -printf '.' | wc -c)"
+    rm -rf -- "$target"
+  else
+    before_count=1
+    rm -f -- "$target"
+  fi
+  [[ ! -e "$target" && ! -L "$target" ]] || die "清理后仍有残留：$target"
+  printf '[adms-activate] 已清理%s：%s（条目数=%s，验证=absent）\n' \
+    "$label" "$target" "$before_count"
+}
+
+purge_development() {
+  require_deploy_root
+  stop_units
+  local entry
+  for entry in "${DEVELOPMENT_ROOT_ENTRIES[@]}"; do
+    purge_fixed_entry "$DEPLOY_ROOT/$entry" "$DEPLOY_ROOT" "部署产物"
+  done
+
+  local shared="$DEPLOY_ROOT/shared"
+  if [[ -e "$shared" || -L "$shared" ]]; then
+    [[ -d "$shared" && ! -L "$shared" ]] || die "共享目录必须是实体目录"
+    [[ "$(readlink -f -- "$shared")" == "$shared" ]] || die "共享目录含符号链接路径段"
+    for entry in "${DEVELOPMENT_SHARED_ENTRIES[@]}"; do
+      purge_fixed_entry "$shared/$entry" "$shared" "共享运行产物"
+    done
+  fi
+  audit purge-development
+}
+
+start_units() {
+  local unit attempt
+  systemctl daemon-reload
+  for unit in "${UNITS[@]}"; do
+    for (( attempt = 1; attempt <= SERVICE_START_ATTEMPTS; attempt++ )); do
+      systemctl reset-failed "$unit" || true
+      if systemctl start "$unit" && systemctl is-active --quiet "$unit"; then
+        break
+      fi
+      [[ "$attempt" -lt "$SERVICE_START_ATTEMPTS" ]] || return 1
+      sleep "$attempt"
+    done
+  done
+  systemctl enable "${UNITS[@]}"
+}
+
+prepare_runtime_directories() {
+  local runtime_parent
+  runtime_parent="$(dirname -- "$SNMP_SOCKET_DIR")"
+  [[ -d "$runtime_parent" && ! -L "$runtime_parent" ]] ||
+    die "SNMP IPC 运行目录父路径不存在或为符号链接：$runtime_parent"
+  if [[ -e "$SNMP_SOCKET_DIR" || -L "$SNMP_SOCKET_DIR" ]]; then
+    [[ -d "$SNMP_SOCKET_DIR" && ! -L "$SNMP_SOCKET_DIR" ]] ||
+      die "SNMP IPC 运行目录不是安全实体目录：$SNMP_SOCKET_DIR"
+  fi
+  install -d -o adms-snmp -g adms-rdaemon-snmp -m 0750 "$SNMP_SOCKET_DIR"
+  chown adms-snmp:adms-rdaemon-snmp "$SNMP_SOCKET_DIR"
+  chmod 0750 "$SNMP_SOCKET_DIR"
+  install -d -o adms-rdaemon -g adms-recordings-client -m 0750 /run/devicemanage/recordings-control
+  install -d -o adms-recordings -g adms-recordings-client -m 0750 /run/devicemanage/recordings-tap
+}
+
+atomic_link() {
+  local target="$1"
+  local link_path="$2"
+  local temporary="${link_path}.next.$$"
+  rm -f -- "$temporary"
+  ln -s -- "$target" "$temporary"
+  mv -Tf -- "$temporary" "$link_path"
+}
+
+activate() {
+  local manifest="$1"
+  load_manifest "$manifest"
+  [[ ! -e "$CURRENT_LINK" || -L "$CURRENT_LINK" ]] || die "current 不是符号链接，拒绝覆盖"
+
+  stop_units
+  atomic_link "$RELEASE_DIR" "$CURRENT_LINK"
+  prepare_runtime_directories
+  start_units
+  audit activate
+}
+
+deactivate() {
+  stop_units
+  audit deactivate
+}
+
+require_root
+[[ "$#" -ge 1 ]] || die "用法：adms-activate <activate <manifest>|deactivate|purge-development>"
+case "$1" in
+  activate)
+    [[ "$#" == "2" ]] || die "activate 只接受一个激活清单路径"
+    activate "$2"
+    ;;
+  deactivate)
+    [[ "$#" == "1" ]] || die "deactivate 不接受额外参数"
+    deactivate
+    ;;
+  purge-development)
+    [[ "$#" == "1" ]] || die "purge-development 不接受额外参数"
+    purge_development
+    ;;
+  *) die "不支持的动作：$1" ;;
+esac

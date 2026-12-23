@@ -1,0 +1,45 @@
+[Unit]
+Description=ADMS Base Connection Engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+User=adms-guacd
+Group=adms-guacd
+SupplementaryGroups=adms-release-read adms-gateway-guacd
+WorkingDirectory=__DEPLOY_ROOT__/current
+Environment=BASE_CONNECTION_CONFIG_PATH=__DEPLOY_ROOT__/current/Plugins/baseConnection/config/plugin.yml
+Environment=BASE_CONNECTION_RUNTIME_DIR=__DEPLOY_ROOT__/shared/runtime/base-connection
+# FreeRDP 需要可写 HOME；复用已按运行身份创建的受管目录，不使用系统账号的 /nonexistent。
+Environment=HOME=__DEPLOY_ROOT__/shared/runtime/base-connection
+Environment=BASE_CONNECTION_SOCKET_PATH=/run/devicemanage/guacd/guacd.sock
+Environment=BASE_CONNECTION_SOCKET_GROUP=adms-gateway-guacd
+Environment=BASE_CONNECTION_GUACD_EXECUTABLE=./bin/guacd
+# guacd 监听队列长度。由 deploy.sh 从 conf.yml 的 baseConnection.backlog 渲染——
+# 该配置此前只被解析、从未驱动行为（runner 会回退到硬编码 64），故改配置无效。
+Environment=BASE_CONNECTION_GUACD_BACKLOG=__BASE_CONNECTION_GUACD_BACKLOG__
+PIDFile=__DEPLOY_ROOT__/shared/runtime/base-connection/base-connection.pid
+RuntimeDirectory=devicemanage/guacd
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+ExecStart=__DEPLOY_ROOT__/current/Plugins/baseConnection/bin/base-connection-runner start
+ExecStop=__DEPLOY_ROOT__/current/Plugins/baseConnection/bin/base-connection-runner stop
+ExecReload=__DEPLOY_ROOT__/current/Plugins/baseConnection/bin/base-connection-runner reload
+Restart=on-failure
+RestartSec=3s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+KillMode=mixed
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadOnlyPaths=__DEPLOY_ROOT__/current
+ReadWritePaths=__DEPLOY_ROOT__/shared/runtime/base-connection /run/devicemanage/guacd
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

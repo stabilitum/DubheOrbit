@@ -1,0 +1,180 @@
+#!/bin/sh
+set -eu
+
+MODE="${1:-describe}"
+PLUGIN_DIR="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+RUNTIME_DIR="${SNMP_WATCHER_RUNTIME_DIR:-$PLUGIN_DIR/runtime}"
+WORKER_PATH="${SNMP_WATCHER_WORKER_PATH:-$PLUGIN_DIR/bin/snmp-watcher-worker}"
+MANIFEST_PATH="$PLUGIN_DIR/manifest.yml"
+PID_FILE="$RUNTIME_DIR/snmp-watcher.pid"
+LOG_FILE="$RUNTIME_DIR/snmp-watcher.log"
+
+json_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+read_pid() {
+  if test -f "$PID_FILE"; then
+    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if test -n "$pid" && kill -0 "$pid" 2>/dev/null; then
+      printf '%s' "$pid"
+      return 0
+    fi
+  fi
+  printf 'null'
+}
+
+json_status() {
+  status="$1"
+  health="$2"
+  message="$(json_escape "$3")"
+  pid="$(read_pid)"
+  timestamp="$(date +%s)"
+  printf '{"schemaVersion":1,"plugin":"snmp-watcher","command":"%s","status":"%s","pid":%s,"health":"%s","message":"%s","timestamp":%s}\n' \
+    "$MODE" "$status" "$pid" "$health" "$message" "$timestamp"
+}
+
+json_describe() {
+  version="$(manifest_value version)"
+  api_version="$(manifest_value apiVersion)"
+  compatible_daemon="$(manifest_value compatibleDaemon)"
+  timestamp="$(date +%s)"
+  printf '{"schemaVersion":1,"plugin":"snmp-watcher","command":"describe","status":"DESCRIBED","pid":%s,"health":"OK","message":"SNMP-Watcher external C subsystem runner","timestamp":%s,"details":{"id":"snmp-watcher","version":"%s","apiVersion":"%s","compatibleDaemon":"%s","language":"c","worker":"%s","src":"%s","runtime":"%s","api":"unix:%s","snapshot":"unix:%s"}}\n' \
+    "$(read_pid)" "$timestamp" "$version" "$api_version" "$compatible_daemon" "$WORKER_PATH" "$PLUGIN_DIR/src" "$RUNTIME_DIR" "$API_SOCKET" "$EXECUTOR_SOCKET"
+}
+
+manifest_value() {
+  key="$1"
+  if test -f "$MANIFEST_PATH"; then
+    awk -F': *' -v k="$key" '$1 == k {print $2; exit}' "$MANIFEST_PATH" | tr -d '"'
+  fi
+}
+
+API_SOCKET="${SNMP_WATCHER_API_SOCKET:-/run/devicemanage/snmp-watcher/worker.sock}"
+EXECUTOR_SOCKET="${SNMP_WATCHER_EXECUTOR_SOCKET:-/run/devicemanage/snmp-watcher/executor.sock}"
+
+is_running() {
+  test -f "$PID_FILE" || return 1
+  pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+  test -n "$pid" || return 1
+  kill -0 "$pid" 2>/dev/null
+}
+
+build_worker_if_needed() {
+  if test -x "$WORKER_PATH"; then
+    return 0
+  fi
+  if test ! -f "$PLUGIN_DIR/src/Makefile"; then
+    json_status FAILED ERROR "missing C subsystem Makefile"
+    exit 1
+  fi
+  make -C "$PLUGIN_DIR/src" install >/dev/null
+}
+
+http_post() {
+  path="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --unix-socket "$API_SOCKET" -X POST "http://localhost$path"
+  else
+    return 1
+  fi
+}
+
+http_get() {
+  path="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --unix-socket "$API_SOCKET" "http://localhost$path"
+  else
+    return 1
+  fi
+}
+
+export SNMP_WATCHER_RUNTIME_DIR="$RUNTIME_DIR"
+export SNMP_WATCHER_API_SOCKET="$API_SOCKET"
+export SNMP_WATCHER_EXECUTOR_SOCKET="$EXECUTOR_SOCKET"
+mkdir -p "$RUNTIME_DIR"
+mkdir -p "$(dirname "$API_SOCKET")"
+
+case "$MODE" in
+  describe)
+    json_describe
+    ;;
+  validate)
+    test -f "$MANIFEST_PATH"
+    test -d "$PLUGIN_DIR/src/core"
+    test -d "$PLUGIN_DIR/src/config"
+    test -d "$PLUGIN_DIR/src/snmp"
+    test -d "$PLUGIN_DIR/src/http"
+    test -d "$PLUGIN_DIR/src/storage"
+    test -d "$PLUGIN_DIR/src/util"
+    test -f "$PLUGIN_DIR/src/Makefile"
+    build_worker_if_needed
+    "$WORKER_PATH" --validate
+    json_status VALID OK "validation ok"
+    ;;
+  start)
+    if is_running; then
+      json_status RUNNING OK "already running"
+      exit 0
+    fi
+    build_worker_if_needed
+    nohup "$WORKER_PATH" >>"$LOG_FILE" 2>&1 &
+    echo "$!" > "$PID_FILE"
+    i=0
+    while [ "$i" -lt 100 ]; do
+      if ! is_running; then
+        json_status FAILED ERROR "worker exited before API became ready; see $LOG_FILE"
+        exit 1
+      fi
+      if http_get "/health" >/dev/null 2>&1 || http_get "/samples/latest?limit=1" >/dev/null 2>&1; then
+        json_status RUNNING OK "started"
+        exit 0
+      fi
+      i=$((i + 1))
+      sleep 0.1
+    done
+    json_status FAILED ERROR "timed out waiting for local API unix:$API_SOCKET; see $LOG_FILE"
+    exit 1
+    ;;
+  stop)
+    if is_running; then
+      pid="$(cat "$PID_FILE")"
+      kill "$pid" 2>/dev/null || true
+      i=0
+      while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 30 ]; do
+        i=$((i + 1))
+        sleep 0.1
+      done
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+    json_status STOPPED OK "stopped"
+    ;;
+  status)
+    if is_running; then
+      json_status RUNNING OK "running"
+      if test "${SNMP_WATCHER_STATUS_DETAIL:-}" = "samples"; then
+        http_get "/samples/latest?limit=${SNMP_WATCHER_SAMPLE_LIMIT:-100}" || true
+        printf '\n'
+      fi
+      exit 0
+    fi
+    json_status STOPPED WARN "stopped"
+    exit 1
+    ;;
+  reload)
+    if is_running; then
+      http_post "/reload" >/dev/null
+      if test "${SNMP_WATCHER_POLL_NOW:-false}" = "true"; then
+        http_post "/poll-now" >/dev/null || true
+      fi
+      json_status RUNNING OK "reload accepted"
+      exit 0
+    fi
+    "$0" start
+    ;;
+  *)
+    json_status FAILED ERROR "unsupported command"
+    exit 2
+    ;;
+esac

@@ -1,0 +1,13 @@
+ADMS 管理前端第三方声明
+
+本前端基于 ContiNew Admin（continew-ui）进行业务适配，已修改界面、身份请求、路由与发布配置。
+来源：https://github.com/continew-org/continew-admin
+上游许可证：continew-apache-2.0.txt，Apache License 2.0。
+核对许可证的上游提交：17e373f39a50e29834afc017eebbd6f6110b5b68。
+此提交标记许可证的核对来源，不代表本项目模板的确切来源版本。
+
+bundled-modules.json：本次发布的 JavaScript 模块的包名、版本及上游提供的许可信息。
+font-geist.txt、font-noto-sans-sc.txt：本次打包字体的原始声明。以上文件均位于本目录。
+ADMS 专有许可证不替代第三方组件的许可证。
+
+guacamole-common-js 1.5.0：Apache Guacamole JavaScript 客户端，Apache License 2.0。发行包来源：https://github.com/padarom/guacamole-common-js；许可证见 guacamole-apache-2.0.txt。

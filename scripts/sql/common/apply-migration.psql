@@ -1,0 +1,16 @@
+SET ROLE :"db_owner";
+LOCK TABLE audit.schema_migrations IN SHARE ROW EXCLUSIVE MODE;
+ALTER TABLE audit.schema_migrations ADD COLUMN IF NOT EXISTS sha256 text
+    CHECK (sha256 ~ '^[a-f0-9]{64}$');
+-- 旧账本没有可信的内容摘要，禁止把当前磁盘文件当作历史执行证据。
+SELECT EXISTS (SELECT FROM audit.schema_migrations WHERE filename = :'migration_name'
+    AND sha256 IS DISTINCT FROM :'migration_sha256') AS drifted \gset
+\if :drifted
+DO $$ BEGIN RAISE EXCEPTION '迁移内容变更或旧账本未核验，停止升级'; END $$;
+\endif
+SELECT NOT EXISTS (SELECT 1 FROM audit.schema_migrations WHERE filename = :'migration_name') AS pending \gset
+\if :pending
+\i :migration_file
+INSERT INTO audit.schema_migrations (filename, applied_at, sha256)
+VALUES (:'migration_name', (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT, :'migration_sha256');
+\endif

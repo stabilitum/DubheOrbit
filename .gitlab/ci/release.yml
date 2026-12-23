@@ -1,0 +1,22 @@
+release:preflight:
+  extends:
+    - .pipeline_input_contract
+    - .release_rules
+  stage: release-preflight
+  resource_group: "adms-testing-target"
+  script:
+    - bash -o pipefail -c 'sg adms-release-read -c "bash .gitlab/scripts/preflight.sh release" 2>&1 | tee .ci-logs/release-preflight.log'
+    - bash -o pipefail -c 'sg adms-release-read -c "bash .gitlab/scripts/release.sh inspect" 2>&1 | tee -a .ci-logs/release-preflight.log'
+
+release:publish:
+  extends:
+    - .pipeline_input_contract
+    - .release_rules
+  stage: release-publish
+  needs:
+    - "release:preflight"
+  interruptible: false
+  retry: 0
+  resource_group: "adms-testing-target"
+  script:
+    - bash -o pipefail -c 'sg adms-release-read -c "bash .gitlab/scripts/release.sh publish" 2>&1 | tee .ci-logs/release-publish.log'

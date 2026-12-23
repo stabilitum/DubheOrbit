@@ -1,0 +1,49 @@
+# ADMS-V1 Nginx deployment policy.
+# Copy this file outside the repository, review every value, and pass it with --settings.
+# The installer parses this as strict KEY=value data; it never executes the file as shell code.
+
+# HSTS applies only to HTTPS responses. Enable subdomains/preload only after the customer confirms
+# every name in the domain tree is permanently HTTPS-only.
+HSTS_MAX_AGE_SECONDS=31536000
+HSTS_INCLUDE_SUBDOMAINS=false
+HSTS_PRELOAD=false
+
+# Request limits. UPLOAD_MAX_BODY_BYTES is hard-limited by the installer to 500 MiB.
+AUTH_MAX_BODY_BYTES=65536
+API_MAX_BODY_BYTES=524288
+UPLOAD_MAX_BODY_BYTES=524288000
+API_TIMEOUT_SECONDS=30
+UPLOAD_TIMEOUT_SECONDS=300
+
+# WebSocket contract: applications should exchange a heartbeat every 30 seconds. Nginx closes a
+# connection after 90 seconds without upstream data, allowing two missed heartbeat responses.
+WEBSOCKET_HEARTBEAT_SECONDS=30
+WEBSOCKET_IDLE_TIMEOUT_SECONDS=90
+
+# Start in observation mode. Change to false only after reviewing Nginx access/error metrics.
+RATE_LIMIT_DRY_RUN=true
+API_RATE_LIMIT=60r/s
+API_RATE_BURST=120
+AUTH_RATE_LIMIT=30r/m
+AUTH_RATE_BURST=10
+WS_RATE_LIMIT=30r/m
+WS_RATE_BURST=10
+CONNECTION_LIMIT=100
+
+# Comma-separated monitoring networks. Both liveness and readiness endpoints use this allow-list,
+# while returning separate results. Add every customer monitoring CIDR explicitly.
+HEALTH_ALLOW_CIDRS=127.0.0.1/32,::1/128
+
+# Optional trusted reverse proxies in front of this Nginx. Empty means client-supplied forwarding
+# headers are ignored. When configured, X-Forwarded-For is accepted only from these CIDRs.
+REAL_IP_TRUSTED_CIDRS=
+
+# Optional whole-panel access controls. Empty PANEL_ALLOW_CIDRS means no IP restriction.
+# Empty PANEL_MTLS_CA means mTLS is disabled. Supplying a CA path requires every panel client,
+# including health-check clients, to present a certificate trusted by that CA.
+PANEL_ALLOW_CIDRS=
+PANEL_MTLS_CA=
+
+# Optional exact HTTPS/WSS origins used only when Web and API are on different origins.
+# Example: https://api.customer.example,wss://api.customer.example
+CSP_CONNECT_ORIGINS=

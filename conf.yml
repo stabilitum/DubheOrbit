@@ -1,0 +1,259 @@
+app:
+  name: "AuroraDeviceManage"
+  title: "DeviceManage"
+  version: "0.0.1"
+  env: "dev"
+  apiPrefix: "/api/v1"
+
+# 受管测试部署使用此身份校验服务证书和 HTTPS 冒烟请求。
+deployment:
+  web:
+    host: "192.168.40.60"
+    tlsPolicy: "test-pinned"
+
+database:
+  postgres:
+    host: "127.0.0.1"
+    port: 5432
+    database: "device_manage"
+    username: "AuroraDVM_User"
+    password: "__CORE_DB_PASSWORD__"
+    ssl:
+      mode: "disabled"
+      caCertificate: ""
+      clientCertificate: ""
+      clientKey: ""
+  pool:
+    maxConnections: 10
+    minConnections: 0
+    acquireTimeoutSeconds: 10
+
+redis:
+  enabled: true
+  host: "127.0.0.1"
+  port: 6379
+  username: ""
+  password: ""
+  database: 0
+  keyPrefix: "adms:v1:"
+  maxValueBytes: 1048576
+  pool:
+    maxConnections: 16
+    waitTimeoutMillis: 2000
+    createTimeoutMillis: 2000
+    recycleTimeoutMillis: 2000
+
+# 本地按需启用。受保护部署会为两个独立实例分配端口并生成 ACL 凭据。
+readRedis:
+  enabled: false
+  host: "127.0.0.1"
+  port: 6380
+  username: ""
+  password: ""
+  database: 0
+  keyPrefix: "adms:v1:"
+  maxValueBytes: 1048576
+
+storageExecutor:
+  # FIX-12：RDaemon → StorageExecutor 管理请求的 HMAC 凭据。部署期由 preflight 以
+  # __GENERATED_STORAGE_EXECUTOR_HMAC__ 渲染；必须与执行面副本配置的
+  # security.callerSecrets["adms-rdaemon"] 同值。
+  hmacSecret: "__GENERATED_STORAGE_EXECUTOR_HMAC__"
+  database:
+    host: "127.0.0.1"
+    port: 5432
+    database: "adms_storage"
+    username: "adms_storage_app"
+  # 测试机默认部署根目录；预检会按 deploy_root 渲染到 StorageExecutor 专属配置。
+  localRoot: "/opt/build/shared/storage-executor/objects"
+
+# 独立媒体执行面的全局计算预算；上线以 MR 验证和真实媒体门禁为准。
+recordingsManager:
+  maxThreads: 8
+  maxQueuedJobs: 64
+  hardwareDevice: null
+  deviceAllowlist: []
+  policy:
+    enabled: true
+    ingestSessionBytes: 5242880
+    ingestGlobalBytes: 67108864
+    ingestQueuePackets: 1024
+    ingestBackpressureMs: 5000
+
+identityExecutor:
+  database:
+    host: "127.0.0.1"
+    port: 5432
+    database: "device_manage"
+    username: "adms_auth_app"
+  socketPath: "/run/devicemanage/identity-executor/control.sock"
+  allowedUsers:
+    - "adms-rdaemon"
+    - "adms-gateway"
+  hmacSecret: "__GENERATED_AT_DEPLOY__"
+  authentication:
+    maxConcurrentPasswordChecks: 4
+
+idclExecutor:
+  socketPath: "/run/devicemanage/idcl-executor/control.sock"
+  hmacSecret: "__GENERATED_IDCL_EXECUTOR_HMAC__"
+
+backend:
+  server:
+    host: "127.0.0.1"
+    port: 18085
+    profile: "sql"
+  http:
+    requestTimeoutSeconds: 30
+    jsonBodyLimitBytes: 524288
+    # Absolute application ceiling. Individual upload APIs must impose stricter MIME/type/size
+    # rules and may never raise this value above 524288000 bytes (500 MiB).
+    uploadBodyLimitBytes: 524288000
+    readinessTimeoutSeconds: 3
+  cors:
+    # Keep disabled for the normal Nginx same-origin deployment. A customer that separates the
+    # Web and API origins must enable this and list every exact HTTPS origin; "*" is rejected.
+    enabled: false
+    allowedOrigins: []
+    allowedMethods:
+      - "GET"
+      - "POST"
+      - "PUT"
+      - "PATCH"
+      - "DELETE"
+      - "OPTIONS"
+    allowedHeaders:
+      - "authorization"
+      - "content-type"
+      - "x-authorization-op"
+      - "x-csrf-token"
+      - "x-requested-with"
+    exposedHeaders:
+      - "x-request-id"
+    allowCredentials: true
+    maxAgeSeconds: 600
+  runtime:
+    workerThreads: 0
+    maxBlockingThreads: 32
+  tasks:
+    auditQueueSize: 10000
+    cleanupIntervalSeconds: 60
+    pluginHealthIntervalSeconds: 10
+    snmpCollectIntervalSeconds: 30
+    snmpAlertIntervalSeconds: 30
+    snmpEscalateIntervalSeconds: 30
+  session:
+    cookieName: "DM_MAIN_SESSION"
+    cookieDomain: ""
+    cookiePath: "/"
+    secure: true
+    httpOnly: true
+    sameSite: "Lax"
+    mainSessionTtlSeconds: 28800
+    sessionSecret: "dev-only-main-session-secret-change-before-production-32-bytes"
+    opTokenTtlSeconds: 30
+    opTokenSecret: "dev-only-op-token-secret-change-before-production-32-bytes"
+    playbackTokenSecret: "dev-only-playback-token-secret-change-before-production-32-bytes"
+    terminalTicketTtlSeconds: 60
+    terminalSessionTtlSeconds: 600
+    sessionIdleTimeoutSeconds: 1800
+    slidingRenewalEnabled: true
+  auth:
+    captcha:
+      enabled: true
+      length: 5
+      ttlSeconds: 120
+      secret: "dev-only-captcha-secret-change-before-production-32-bytes"
+    login:
+      maxFailedAttempts: 3
+      failureWindowSeconds: 600
+      lockSeconds: 900
+  security:
+    # AES-256-GCM 密钥来源：设备凭据密码/私钥落库前用此 secret 经 HKDF 派生密钥加密。
+    # 生产环境必须替换为唯一强随机值（≥32 字节），否则启动 fail-fast。
+    credentialSecret: "dev-only-credential-secret-change-before-production-32-bytes"
+  jwe:
+    # 所有 JSON 写请求使用 ECDH-ES+A256GCM Compact JWE。部署流水线生成 P-256 密钥，
+    # 并将下列占位符替换为共享目录中的私钥、公钥 JWK 与不可预测 kid。
+    enabled: true
+    activeKid: "__GENERATED_JWE_KID__"
+    privateKeyPath: "__GENERATED_JWE_PRIVATE_KEY_PATH__"
+    publicJwkPath: "__GENERATED_JWE_PUBLIC_JWK_PATH__"
+    previousKeys: []
+    maxAgeSeconds: 60
+    clockSkewSeconds: 5
+  uploads:
+    # 站点 LOGO 上传策略。字节统一通过 StorageExecutor 加密持久化，经 Public 端点授权回源，
+    # 不暴露文件系统路径。允许类型与前端 LOGO_UPLOAD_POLICY 严格一致（png/jpeg/webp），
+    # 刻意排除 svg 以杜绝图片内嵌脚本的 XSS。
+    logo:
+      # 返回给前端的 URL 前缀；实际字节由 GET /api/v1/public/assets/logo 流式返回。
+      publicBaseUrl: "/api/v1/public/assets/logo"
+      maxBytes: 5242880 # 5 MiB，须 ≤ http.uploadBodyLimitBytes
+      allowedMimeTypes:
+        - "image/png"
+        - "image/jpeg"
+        - "image/webp"
+    # 用户中心自助头像上传策略。与 logo 共用同一策略类型（ImageUploadSection），
+    # 即同样按**内容嗅探**判定、同样排除 svg，但 URL 前缀与大小上限各自独立。
+    avatar:
+      # 返回给前端的 URL 前缀；实际字节由该前缀下的授权端点流式返回。
+      publicBaseUrl: "/api/v1/user-center/avatar"
+      maxBytes: 1258291 # 1.2 MiB，须 ≤ http.uploadBodyLimitBytes
+      allowedMimeTypes:
+        - "image/png"
+        - "image/jpeg"
+        - "image/webp"
+
+plugins:
+  root: "./Plugins"
+  baseConnection:
+    enabled: true
+    path: "./Plugins/baseConnection"
+    transport: "unix"
+    socketPath: "/run/devicemanage/guacd/guacd.sock"
+    controlSocketPath: "/run/devicemanage/rdaemon/gateway-control.sock"
+    manageProcess: false
+    executable: "guacd"
+    logLevel: "info"
+    startupTimeoutMs: 5000
+    connectTimeoutMs: 60000
+    backlog: 64
+    # 测试连接允许访问的设备网段；未列入的私网、回环、链路本地和元数据地址仍拒绝。
+    testTargetAllowCidrs:
+      - "192.168.40.0/24"
+  snmpWatcher:
+    enabled: true
+    path: "./Plugins/snmpWatcher"
+    # SNMP-Watcher 执行面专属数据库。RDaemon 不读取此数据库；控制面迁移通过 Unix IPC 完成。
+    database:
+      host: "127.0.0.1"
+      port: 5432
+      database: "adms_snmp"
+      username: "adms_snmp_app"
+    # systemd 独立托管 worker，主体仅通过 Unix socket 探活和下发配置。
+    manageProcess: false
+    worker: "bin/snmp-watcher-worker"
+    startupTimeoutMs: 10000
+    polling:
+      enabled: true
+      intervalSeconds: 60
+      timeoutMs: 3000
+      retries: 2
+    trap:
+      enabled: true
+      listenHost: "0.0.0.0"
+      listenPort: 9162
+    storage:
+      maxSamples: 5000
+    api:
+      socketPath: "/run/devicemanage/snmp-watcher/worker.sock"
+      executorSocketPath: "/run/devicemanage/snmp-watcher/executor.sock"
+      # FIX-12：RDaemon → SNMP 执行面控制请求的 HMAC 凭据。部署期由 preflight 以
+      # __GENERATED_SNMP_EXECUTOR_HMAC__ 渲染；必须与执行面副本配置的
+      # security.callerSecrets["adms-rdaemon"] 同值。
+      executorHmacSecret: "__GENERATED_SNMP_EXECUTOR_HMAC__"
+    defaults:
+      version: "v2c"
+      port: 161
+      targetHost: ""

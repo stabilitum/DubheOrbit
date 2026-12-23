@@ -1,0 +1,30 @@
+* text=auto
+*.sh text eol=lf
+*.sql text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.am text eol=lf
+*.in text eol=lf
+*.ac text eol=lf
+*.m4 text eol=lf
+Makefile text eol=lf
+configure text eol=lf
+Plugins/**/bin/* text eol=lf
+Plugins/**/build-aux/* text eol=lf
+*.java text eol=lf
+*.py text eol=lf
+*.ts text eol=lf
+*.vue text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.template text eol=lf
+CODEOWNERS text eol=lf
+# 前端格式检查按 LF 比对；Windows checkout 也应与 Linux Runner 一致。
+Web/**/*.tsx text eol=lf
+Web/**/*.html text eol=lf
+Web/**/*.css text eol=lf
+Web/**/*.md text eol=lf
+Web/index.html text eol=lf
+# 作业私有数据库和故障注入脚本只在 Runner checkout 使用，不随 Release 源码快照分发。
+.gitlab/scripts/browser-fixture export-ignore

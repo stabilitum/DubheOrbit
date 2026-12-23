@@ -1,0 +1,209 @@
+spec:
+  inputs:
+    workflow:
+      type: string
+      options:
+        - "全量部署"
+        - "自动发版"
+      default: "全量部署"
+      description: "全量部署先构建并校验制品，再重置 ADMS 测试数据和受管产物并部署。自动发版只提取当前已部署成果。"
+    expected_deploy_sha:
+      type: string
+      default: ""
+      regex: '^([0-9a-f]{40})?$'
+      description: "API 全量部署必填：已验收 main 合并提交的完整 SHA。提交不一致时不会重置测试机。"
+    version_bump:
+      type: string
+      description: "版本递增：数字版本递增策略，由项目经理决定；部署流程中自动固定为不适用。"
+      rules:
+        - if: $[[ inputs.workflow ]] == '自动发版'
+          options:
+            - "修订版本"
+            - "副版本"
+            - "主版本"
+            - "仅更新日期和阶段"
+          default: "修订版本"
+        - options:
+            - "不适用"
+          default: "不适用"
+    release_channel:
+      type: string
+      description: "版本阶段：版本成熟度；只有正式版 Release 会在说明中标记为稳定。"
+      rules:
+        - if: $[[ inputs.workflow ]] == '自动发版'
+          options:
+            - "基础版 Base"
+            - "内部测试版 Alpha"
+            - "公开测试版 Beta"
+            - "候选版 RC"
+            - "正式版 Release"
+          default: "基础版 Base"
+        - options:
+            - "不适用"
+          default: "不适用"
+    allow_same_commit:
+      type: boolean
+      default: false
+      description: "重复发版保护：默认禁止同一部署提交重复发版；只有项目经理确认阶段晋级时才能开启。"
+    deploy_root:
+      type: string
+      default: "/opt/build"
+      regex: '^/(opt|srv)(/[A-Za-z0-9][A-Za-z0-9._-]*)+$'
+      description: "部署根目录：测试机完整部署根目录，只允许 /opt 或 /srv 下无点路径段的绝对路径。"
+    config_file:
+      type: string
+      default: "/opt/build/shared/conf.yml"
+      regex: '^/(etc|opt|srv)(/[A-Za-z0-9][A-Za-z0-9._-]*)+$'
+      description: "运行配置文件：全量部署固定为部署根目录下的 shared/conf.yml，并每次用当前提交重新生成；不兼容旧应用配置。"
+    backend_port:
+      type: number
+      default: 18085
+      description: "后端健康端口：RDaemon loopback 健康端口，必须与运行配置一致，脚本再次校验 1-65535。"
+    require_ready:
+      type: boolean
+      default: true
+      description: "依赖就绪检查：开启时部署必须同时通过 live 与 ready；关闭时仍强制通过 live。"
+    health_attempts:
+      type: number
+      options:
+        - 6
+        - 12
+        - 24
+      default: 12
+      description: "健康检查次数：服务启动后健康检查的最大尝试次数。"
+    health_interval_seconds:
+      type: number
+      options:
+        - 2
+        - 5
+        - 10
+      default: 5
+      description: "健康检查间隔：两次健康检查之间的等待秒数。"
+    service_start_attempts:
+      type: number
+      options:
+        - 1
+        - 2
+        - 3
+      default: 2
+      description: "服务启动尝试次数：每个 systemd 服务启动失败后的有界重试次数。"
+    release_upload_retries:
+      type: number
+      options:
+        - 1
+        - 3
+        - 5
+      default: 3
+      description: "发版上传重试次数：上传 Generic Package 时对瞬时网络错误的重试次数。"
+    release_package_name:
+      type: string
+      default: "adms-release"
+      regex: '^[a-z0-9][a-z0-9._-]{0,127}$'
+      description: "发版包名称：GitLab Generic Package 名称。"
+---
+
+workflow:
+  name: "ADMS · $[[ inputs.workflow ]] · ${CI_COMMIT_REF_NAME}"
+  rules:
+    # 破坏性全量部署和自动发版都只能在 protected 默认分支上由受控入口触发。
+    - if: '$CI_PIPELINE_SOURCE == "api" && "$[[ inputs.workflow ]]" == "全量部署" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_SHA == "$[[ inputs.expected_deploy_sha ]]"'
+    - if: '$CI_PIPELINE_SOURCE == "api" && "$[[ inputs.workflow ]]" == "自动发版" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && "$[[ inputs.workflow ]]" == "全量部署" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && "$[[ inputs.workflow ]]" == "自动发版" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+    # Merge requests run the verify gate only; deploy/release jobs stay off via their own
+    # default-branch rules. `push` is intentionally excluded so an open MR never double-runs
+    # (branch pipeline + MR pipeline) on the same commit.
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      auto_cancel:
+        on_new_commit: interruptible
+    - when: never
+
+include:
+  - local: ".gitlab/ci/common.yml"
+  - local: ".gitlab/ci/verify.yml"
+  - local: ".gitlab/ci/deploy.yml"
+  - local: ".gitlab/ci/release.yml"
+
+.pipeline_input_contract:
+  tags:
+    - "Linux"
+    - "NodeJS"
+    - "GCC"
+    - "Rust"
+    - "ADMS-Published"
+  timeout: 30m
+  interruptible: true
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+      - scheduler_failure
+      - api_failure
+  variables:
+    GIT_STRATEGY: "clone"
+    GIT_DEPTH: "0"
+    GIT_CHECKOUT: "true"
+    GIT_CLEAN_FLAGS: "none"
+    FF_TIMESTAMPS: "true"
+    COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+  before_script:
+    - mkdir -p .ci-logs
+    - chmod +x .gitlab/scripts/*.sh
+    - export PATH="${HOME:?HOME is required}/.cargo/bin:/usr/local/cargo/bin:/opt/rust/bin:/usr/local/sbin:/usr/sbin:/sbin:$PATH"
+    - >-
+      .gitlab/scripts/write-inputs.sh
+      --workflow '$[[ inputs.workflow ]]'
+      --expected-deploy-sha '$[[ inputs.expected_deploy_sha ]]'
+      --version-bump '$[[ inputs.version_bump ]]'
+      --release-channel '$[[ inputs.release_channel ]]'
+      --allow-same-commit '$[[ inputs.allow_same_commit ]]'
+      --deploy-root '$[[ inputs.deploy_root ]]'
+      --config-file '$[[ inputs.config_file ]]'
+      --backend-port '$[[ inputs.backend_port ]]'
+      --require-ready '$[[ inputs.require_ready ]]'
+      --health-attempts '$[[ inputs.health_attempts ]]'
+      --health-interval '$[[ inputs.health_interval_seconds ]]'
+      --service-start-attempts '$[[ inputs.service_start_attempts ]]'
+      --release-upload-retries '$[[ inputs.release_upload_retries ]]'
+      --release-package-name '$[[ inputs.release_package_name ]]'
+  after_script:
+    - bash .gitlab/scripts/after-job.sh "$CI_JOB_STATUS" "$CI_JOB_NAME" 2>&1 | tee -a ".ci-logs/after-job-${CI_JOB_ID}.log" || true
+  artifacts:
+    when: always
+    expire_in: 90 days
+    paths:
+      - .ci-logs/
+
+.deploy_rules:
+  rules:
+    - if: '($CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "web") && "$[[ inputs.workflow ]]" == "全量部署" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+    - when: never
+
+.release_rules:
+  rules:
+    # 与 .deploy_rules 对齐：自动发版同样只允许 protected 默认分支上的受控触发，
+    # 否则未受保护的默认分支也能从 Web UI 发版并创建 Tag/Release。
+    - if: '($CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "web") && "$[[ inputs.workflow ]]" == "自动发版" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+    - when: never
+
+# 临时工具作业：仅在 tooling/rustfmt-export 分支运行，用于导出 `cargo fmt` 结果。
+# 该分支不合并；格式化结果由 Lead 以普通提交应用到修复分支后即删除。
+tooling:rustfmt-export:
+  stage: verify
+  tags:
+    - "Linux"
+    - "NodeJS"
+    - "GCC"
+    - "Rust"
+    - "ADMS-Published"
+  timeout: 30m
+  rules:
+    - if: '$CI_COMMIT_REF_NAME == "tooling/rustfmt-export"'
+  script:
+    - cd "$CI_PROJECT_DIR/RDaemon" && cargo fmt --all
+    - cd "$CI_PROJECT_DIR"
+    - tar -czf "$CI_PROJECT_DIR/rustfmt-export.tgz" RDaemon/src Plugins/idclExecutor/src Plugins/notificationExecutor/src Plugins/identityExecutor/src Plugins/storageExecutor/src Plugins/snmpWatcher/src Plugins/recordingsManager/src
+  artifacts:
+    paths:
+      - rustfmt-export.tgz
+    expire_in: 1 day

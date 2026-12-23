@@ -1,0 +1,22 @@
+PL/SQL debugging contributions
+
+The PL/SQL debugger incorporates work by Ziyu Yang (yangziyu1230) from:
+https://github.com/yangziyu1230/dbx
+Oracle: 2b4b67eb668f685c9e1972b190abccd063191060 (upstream PR #12067)
+OceanBase Oracle: 1f0aed7f502997ac171e9f70f90619347ddc2767
+
+The DBMS_DEBUG call sequences were adapted by that contribution from OceanBase
+Developer Center (ODC V3.3.2.1), https://github.com/oceanbase/odc, Apache-2.0.
+DBX's integration replaces the persistent helper package with anonymous system
+package calls and adds shared desktop/Web session ownership and lifecycle handling.
+
+These contributions are distributed under the Apache License, Version 2.0.
+See LICENSE.
+
+ADMS 的 database_etcd.go 采用 DBX 0.6.75 的 agents/drivers/etcd2-go/kv.go
+节点结构与 v2 条件创建协议（Agent 0.1.4），传输、分页和工作台操作由 ADMS 实现。
+
+CouchDB 浏览参照 DBX 0.6.75 crates/dbx-drivers/src/db/couchdb_driver.rs 的
+_all_dbs、Mango 选择器与 bookmark 协议；绑定账户验证和工作台分页由 ADMS 实现。
+
+RQLite 的只读查询和 sqlite_master 浏览协议参照 DBX 0.6.75 的 crates/dbx-drivers/src/db/rqlite_driver.rs。

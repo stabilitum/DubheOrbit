@@ -1,0 +1,76 @@
+\set ON_ERROR_STOP on
+-- 仅用于全新、独立、已安装主库迁移及种子的基准库。身份域独立验收。
+BEGIN;
+SET LOCAL statement_timeout='10min';
+SET LOCAL jit=off;
+DO $$
+DECLARE realm uuid; prefix text; n integer;
+BEGIN
+  IF current_database()<>'adms_iam_bench' OR to_regclass('auth.auth_credentials') IS NOT NULL THEN
+    RAISE EXCEPTION '请使用独立的空白 IAM 基准库';
+  END IF;
+  FOR n IN 0..9 LOOP
+    prefix:='bench-'||n||'-';
+    IF n=9 THEN
+      SELECT id INTO STRICT realm FROM data.tenants WHERE is_system;
+    ELSE
+      INSERT INTO data.tenants(code,name,package_id) SELECT 'bench-'||n,'基准租户'||n,package_id
+        FROM data.tenants WHERE code='default' RETURNING id INTO STRICT realm;
+    END IF;
+    PERFORM set_config('adms.tenant_id',realm::text,true);
+    INSERT INTO data.iam_user_groups(id,name,code,parent_id,path,depth,created_at,updated_at)
+      SELECT prefix||'d'||i,'部门'||i,prefix||'d'||i,CASE WHEN i>0 THEN prefix||'d0' END,
+        '/部门0'||CASE WHEN i>0 THEN '/部门'||i ELSE '' END,least(i,1),0,0 FROM generate_series(0,499) i;
+    INSERT INTO data.iam_users(id,username,status,created_at,updated_at)
+      SELECT prefix||'u'||i,prefix||'用户'||i,(i%20<>19),0,0 FROM generate_series(0,9999) i;
+    INSERT INTO data.iam_user_group_members(user_id,group_id,primary_group,created_at)
+      SELECT prefix||'u'||(i%10000),prefix||'d'||((i+i/10000)%500),i<10000,0 FROM generate_series(0,CASE WHEN n=9 THEN 14999 ELSE 9999 END) i;
+    INSERT INTO data.iam_roles(id,name,code,group_id,created_at,updated_at,data_scope)
+      SELECT prefix||'r'||i,'角色'||i,prefix||'r'||i,prefix||'d0',0,0,2 FROM generate_series(0,199) i;
+    INSERT INTO data.iam_user_role_bindings(user_id,role_id,group_id,created_at)
+      SELECT prefix||'u'||i,prefix||'r'||((i+j)%200),prefix||'d'||(i%500),0
+      FROM generate_series(0,9999) i CROSS JOIN generate_series(0,2) j;
+    INSERT INTO data.iam_role_feature_grants(role_id,feature_key,created_at)
+      SELECT prefix||'r0','feature.usage-management.'||m||'-management.view',0
+      FROM unnest(ARRAY['user','role','department']) m;
+    INSERT INTO data.iam_role_effective_api_grants(role_id,api_code,created_at)
+      SELECT prefix||'r0','GET:/api/v1/usage/'||m,0
+      FROM unnest(ARRAY['users','users/{id}','roles','roles/{id}','user-groups/tree']) m;
+  END LOOP;
+END $$;
+ANALYZE data.iam_users;
+ANALYZE data.iam_user_groups;
+ANALYZE data.iam_user_group_members;
+ANALYZE data.iam_user_role_bindings;
+ANALYZE data.iam_roles;
+CREATE ROLE bench_directory NOLOGIN NOBYPASSRLS;
+GRANT USAGE ON SCHEMA data TO bench_directory;
+GRANT USAGE ON SCHEMA api TO bench_directory;
+GRANT EXECUTE ON FUNCTION api.permits_request(uuid,text,bigint,bigint,text),
+    api.directory_stamp(uuid,text,bigint,bigint,text,boolean,boolean) TO bench_directory;
+GRANT SELECT ON ALL TABLES IN SCHEMA data TO bench_directory;
+GRANT EXECUTE ON FUNCTION data.session_tenant() TO bench_directory;
+SELECT set_config('adms.tenant_id',id::text,true) FROM data.tenants WHERE code='bench-0';
+SET LOCAL adms.actor_id='bench-0-u0';
+SET LOCAL ROLE bench_directory;
+SET LOCAL plan_cache_mode=force_generic_plan;
+SET LOCAL join_collapse_limit=4;
+SET LOCAL from_collapse_limit=4;
+SELECT format('PREPARE directory_page(text,boolean,text,bigint,bigint) AS %s', :'page') \gexec
+DO $$ BEGIN
+  IF (SELECT count(DISTINCT id) FROM data.visible_user_memberships)<>10000 THEN
+    RAISE EXCEPTION '基准身份未覆盖全部成员，拒绝采集空计划';
+  END IF;
+END $$;
+SELECT format('CREATE TEMP VIEW benchmark_roles AS %s', :'roles') \gexec
+SELECT data.session_tenant() AS realm \gset
+EXPLAIN (ANALYZE,BUFFERS,WAL,FORMAT JSON)
+    SELECT api.permits_request(:'realm','bench-0-u0',0,1,'GET:/api/v1/usage/users');
+EXPLAIN (ANALYZE,BUFFERS,WAL,FORMAT JSON)
+    SELECT * FROM api.directory_stamp(:'realm','bench-0-u0',0,1,NULL,false,false);
+EXPLAIN (ANALYZE,BUFFERS,WAL,FORMAT JSON) EXECUTE directory_page('',NULL,NULL,20,0);
+EXPLAIN (ANALYZE,BUFFERS,WAL,FORMAT JSON) EXECUTE directory_page('用户1',true,NULL,20,500);
+EXPLAIN (ANALYZE,BUFFERS,WAL,FORMAT JSON) EXECUTE directory_page('',NULL,'bench-0-d1',20,0);
+EXPLAIN (ANALYZE,BUFFERS,WAL,FORMAT JSON) SELECT * FROM benchmark_roles;
+EXPLAIN (ANALYZE,BUFFERS,WAL,FORMAT JSON) SELECT * FROM data.visible_departments ORDER BY depth,sort_order,name,id;
+ROLLBACK;

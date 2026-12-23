@@ -1,0 +1,44 @@
+RESET ROLE;
+REVOKE CREATE ON DATABASE device_manage FROM adms_auth_owner;
+GRANT CONNECT ON DATABASE device_manage TO adms_auth_app;
+REVOKE ALL ON SCHEMA public, api, data, audit, auth, auth_audit, identity FROM adms_auth_app;
+REVOKE ALL ON ALL TABLES IN SCHEMA auth, auth_audit FROM adms_auth_app, "AuroraDVM_User";
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA identity, auth, auth_audit FROM PUBLIC, adms_auth_app, "AuroraDVM_User";
+GRANT USAGE ON SCHEMA identity TO adms_auth_app, "AuroraDVM_User";
+GRANT EXECUTE ON FUNCTION api.advance_role_members(text,bigint) TO "AuroraDVM_User";
+GRANT EXECUTE ON FUNCTION api.directory_stamp(uuid,text,bigint,bigint,text,boolean,boolean),
+  api.permits_request(uuid,text,bigint,bigint,text) TO "AuroraDVM_User";
+GRANT EXECUTE ON FUNCTION api.edit_role_members(text,text,text,text,text,text,text,text,text) TO "AuroraDVM_User";
+REVOKE EXECUTE ON FUNCTION api.edit_role_properties(text,text,text,text,text,text,text,text,text)
+  FROM PUBLIC,"AuroraDVM_User";
+REVOKE EXECUTE ON FUNCTION api.touch_iam_users_bound_to_role(text,bigint) FROM PUBLIC,"AuroraDVM_User";
+ALTER ROLE adms_auth_app IN DATABASE device_manage SET search_path = pg_catalog, identity;
+GRANT EXECUTE ON FUNCTION identity.revoke_credentials(text[],bigint[],text),
+  identity.commit_password(uuid,text,text),
+  identity.sync_credentials(text[],bigint[],text) TO "AuroraDVM_User";
+REVOKE EXECUTE ON FUNCTION api.record_credential_decision(uuid),api.read_credential_decision(uuid),
+  api.ack_credential_decision(uuid) FROM PUBLIC,"AuroraDVM_User";
+-- 只授予执行器实际调用的接口。准备记录只能由业务事务生效。
+SELECT format('GRANT EXECUTE ON FUNCTION %s TO adms_auth_app', p.oid::regprocedure)
+FROM pg_proc p WHERE p.pronamespace='identity'::regnamespace AND p.proowner='adms_auth_owner'::regrole
+AND p.proname IN (
+  'claim_outbox_events','cleanup_expired','clear_login_attempts',
+  'complete_idempotent_request','confirm_screen_unlock','consume_ticket','find_principal_credential',
+  'finish_identity_delivery','get_login_lock','issue_login_proof','issue_session','issue_ticket',
+  'lock_screen_session','login_identity','manage_shadow_session','password_changed_at',
+  'stage_password','recent_password_hashes','record_client_rate_limit_failure',
+  'record_login_failure','redeem_ticket_receipt','refresh_session','register_request_nonce',
+  'reserve_idempotent_request','revoke_session','revoke_ticket','screen_lock_secrets',
+  'set_audit_context','set_screen_lock','validate_session'
+) ORDER BY p.oid
+\gexec
+DO $$ BEGIN
+  IF to_regclass('auth_audit.outbox_event') IS NULL
+    OR to_regprocedure('auth_audit.append_audit_event(uuid,text,text,text,jsonb,bigint)') IS NULL
+    OR to_regprocedure('identity.claim_outbox_events(text,bigint,bigint,integer)') IS NULL
+    OR to_regprocedure('identity.set_audit_context(text,text,text,text)') IS NULL
+    OR to_regprocedure('identity.stage_password(uuid,text,text,bigint,text,text,uuid,text)') IS NULL
+    OR to_regprocedure('identity.finish_credential_change(uuid,boolean,bigint)') IS NOT NULL THEN
+    RAISE EXCEPTION '身份域合同不完整或包含旧版结算函数';
+  END IF;
+END $$;

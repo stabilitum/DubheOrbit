@@ -1,0 +1,25 @@
+{
+  "dependencies": [
+    {
+      "name": "openh264",
+      "version": "2.6.0",
+      "commit": "652bdb7719f30b52b08e506645a7322ff1b2cc6f",
+      "archive": "openh264-2.6.0.tar.gz",
+      "source": "https://api.github.com/repos/cisco/openh264/tarball/652bdb7719f30b52b08e506645a7322ff1b2cc6f",
+      "sha256": "73bfd632206983c4c1e550011386556a92c21e19c1d1a4b6580c4980d2111aa8",
+      "license": "BSD-2-Clause",
+      "licenseFile": "openh264-LICENSE.txt"
+    },
+    {
+      "name": "nv-codec-headers",
+      "version": "13.0.19.0",
+      "archive": "nv-codec-headers-13.0.19.0.tar.gz",
+      "source": "https://api.github.com/repos/FFmpeg/nv-codec-headers/tarball/n13.0.19.0",
+      "sha256": "96083edd783af35bfcfb6d1f7224009d09a686d1a80b5bec53b0fd4261514bb1",
+      "license": "MIT",
+      "licenseFile": "nv-codec-headers-LICENSE.txt"
+    }
+  ],
+  "distributionNote": "源码许可证不等于 H.264 专利授权；构建产物分发前须完成适用许可核验。运行时禁止下载编解码器或驱动。",
+  "securityReview": "版本与来源已核实；CVE 扫描与 Linux 组合构建尚未执行，禁止标记生产验收通过。"
+}

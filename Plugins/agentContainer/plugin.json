@@ -1,0 +1,6 @@
+{
+  "name": "AgentContainer",
+  "enabled": false,
+  "mcp": { "enabled": false, "servers": [] },
+  "environment": { "enabled": false, "providers": [] }
+}

@@ -1,0 +1,37 @@
+[Unit]
+Description=ADMS recordingsManager Media Data Plane
+After=adms-rdaemon.service adms-storage-executor.service
+Requires=adms-rdaemon.service adms-storage-executor.service
+
+[Service]
+Type=simple
+User=adms-recordings
+Group=adms-recordings
+SupplementaryGroups=adms-release-read adms-recordings-client adms-storage-client
+WorkingDirectory=__DEPLOY_ROOT__/current
+Environment=RECORDINGS_MANAGER_CONFIG=__DEPLOY_ROOT__/current/Plugins/recordingsManager/config/framework.json
+Environment=RECORDINGS_CONTROL_CREDENTIAL_PATH=__DEPLOY_ROOT__/shared/plugin-config/recordings-manager/control.hmac
+Environment=RECORDINGS_STORAGE_CREDENTIAL_PATH=__DEPLOY_ROOT__/shared/plugin-config/recordings-manager/storage.hmac
+Environment=RUST_LOG=info
+ExecStart=__DEPLOY_ROOT__/current/Plugins/recordingsManager/bin/recordings-manager --serve
+ExecStartPre=+/usr/bin/install -d -o adms-recordings -g adms-recordings-client -m 0750 /run/devicemanage/recordings-tap
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+NoNewPrivileges=true
+DevicePolicy=closed
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadOnlyPaths=__DEPLOY_ROOT__/current __DEPLOY_ROOT__/shared/plugin-config/recordings-manager
+ReadWritePaths=/run/devicemanage/recordings-control /run/devicemanage/storage-executor
+ReadWritePaths=/run/devicemanage/recordings-tap
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+LimitCORE=0
+MemoryMax=2G
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

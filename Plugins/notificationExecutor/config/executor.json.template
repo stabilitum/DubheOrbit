@@ -1,0 +1,16 @@
+{
+  "server": {
+    "socketPath": "/run/devicemanage/notification-executor/control.sock",
+    "allowedUsers": ["adms-rdaemon", "adms-snmp", "adms-idcl"]
+  },
+  "security": {
+    "callerSecrets": {
+      "adms-rdaemon": "__RDAEMON_SECRET_GENERATED_AT_DEPLOY__",
+      "adms-snmp": "__SNMP_SECRET_GENERATED_AT_DEPLOY__",
+      "adms-idcl": "__IDCL_SECRET_GENERATED_AT_DEPLOY__"
+    }
+  },
+  "smtp": null,
+  "webhooks": [],
+  "sms": []
+}

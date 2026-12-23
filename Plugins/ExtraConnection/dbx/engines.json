@@ -1,0 +1,97 @@
+{
+  "oracle": {
+    "agent": "oracle",
+    "version": "2.9.0",
+    "profiles": [
+      "oracle"
+    ]
+  },
+  "postgres": {
+    "agent": "jdbc",
+    "version": "42.7.10",
+    "artifact": "postgresql-42.7.10.jar",
+    "profiles": [
+      "postgres"
+    ],
+    "profileOperations": {
+      "postgres": [
+        "grid",
+        "update",
+        "design",
+        "apply"
+      ]
+    }
+  },
+  "mariadb": {
+    "agent": "jdbc",
+    "version": "3.5.7",
+    "artifact": "mariadb-java-client-3.5.7.jar",
+    "profiles": [
+      "mariadb",
+      "mysql"
+    ],
+    "profileOperations": {
+      "mysql": [
+        "grid",
+        "update",
+        "design",
+        "apply"
+      ],
+      "mariadb": [
+        "grid",
+        "update",
+        "design",
+        "apply"
+      ]
+    }
+  },
+  "sqlserver": {
+    "agent": "jdbc",
+    "version": "13.2.1.jre11",
+    "artifact": "mssql-jdbc-13.2.1.jre11.jar",
+    "profiles": [
+      "sqlserver"
+    ]
+  },
+  "mongodb": {
+    "agent": "mongo",
+    "version": "3.12.14",
+    "profiles": [
+      "mongodb"
+    ],
+    "operations": [
+      "test_connection",
+      "databases",
+      "collections",
+      "documents",
+      "insert"
+    ],
+    "profileOperations": {
+      "mongodb": [
+        "replace"
+      ]
+    }
+  },
+  "redis": {
+    "agent": "redis",
+    "version": "1.9.3",
+    "profiles": [
+      "redis"
+    ],
+    "operations": [
+      "test_connection",
+      "keys",
+      "value",
+      "createkey",
+      "keycommand"
+    ]
+  },
+  "snowflake": {
+    "agent": "jdbc",
+    "version": "3.28.0",
+    "artifact": "snowflake-jdbc-3.28.0.jar",
+    "profiles": [
+      "snowflake"
+    ]
+  }
+}

@@ -1,0 +1,27 @@
+baseConnection:
+  runtime: linux
+  entry: bin/base-connection-runner
+  daemonAdapter: spring-bean
+  transport: unix-socket
+  guacd:
+    socketPath: /run/devicemanage/guacd/guacd.sock
+    controlSocketPath: /run/devicemanage/rdaemon/gateway-control.sock
+    logLevel: info
+    foreground: true
+    manageProcess: false
+    executable: guacd
+    startupTimeoutMs: 5000
+    connectTimeoutMs: 60000
+    # 声明性默认值。**实际生效值**取自 conf.yml 的 baseConnection.backlog，由 deploy.sh
+    # 渲染为 unit 的 BASE_CONNECTION_GUACD_BACKLOG 环境变量；runner 并不解析本文件，
+    # 故仅改这里不会影响运行时。
+    backlog: 64
+    daemonCoupling:
+      requireEnvContract: true
+      requireSocketReadyForStatus: true
+      socketRoot: /run/devicemanage/base-connection
+    protocols:
+      ssh: true
+      telnet: true
+      rdp: true
+      vnc: true

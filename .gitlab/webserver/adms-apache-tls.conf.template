@@ -1,0 +1,126 @@
+# ADMS Apache 虚拟主机只监听 HTTPS，证书由部署主机提供。
+# 端口 443 终止 TLS、提供 SPA，并把 API 代理至回环 RDaemon、把 WebSocket 隧道代理至
+# Gateway Unix socket。deploy.sh 会经 a2enmod 启用 proxy、proxy_http、proxy_wstunnel、
+# rewrite、headers 与 ssl 模块。
+# 占位符：
+#   __DEPLOY_ROOT__  部署根目录（current 指向 releases/<id>；Web 根目录为其 web 子目录）
+#   __BACKEND_PORT__ RDaemon 回环端口（默认 18085）
+#   __API_PREFIX__   API 路径前缀（默认 /api/v1）
+#   __TLS_CERT__     服务器证书路径
+#   __TLS_KEY__      服务器私钥路径
+
+<VirtualHost *:443>
+    ServerName __TLS_HOST__
+    DocumentRoot __DEPLOY_ROOT__/current/web
+
+    ErrorLog ${APACHE_LOG_DIR}/adms-error.log
+    CustomLog ${APACHE_LOG_DIR}/adms-access.log combined
+
+    SSLEngine on
+    SSLCertificateFile __TLS_CERT__
+    SSLCertificateKeyFile __TLS_KEY__
+    SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1
+
+    RewriteEngine On
+    RewriteMap adms_panel "prg:/usr/bin/python3 -I /etc/adms/web-probe/apache-panel-map.py __BACKEND_PORT__" ${APACHE_RUN_USER}:${APACHE_RUN_GROUP}
+    RewriteCond expr "tolower(req('Host')) != tolower('__TLS_HOST__') && tolower(req('Host')) != tolower('__TLS_HOST__:443')"
+    RewriteCond "${adms_panel:%{HTTP_HOST}|deny}" "!=allow"
+    RewriteRule ^ - [R=421,L]
+
+    ProxyPreserveHost On
+    ProxyAddHeaders Off
+    ProxyRequests Off
+    SSLSessionTickets Off
+    # ADMS 响应头：由 scripts/security/proxy-policy.py 生成。
+    Header always set Strict-Transport-Security "max-age=31536000"
+    Header always set X-Frame-Options "DENY"
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+    Header always set Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    Header always set Content-Security-Policy "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:"
+    # ADMS 响应头结束。
+    <Location "/healthz">
+        Require ip 127.0.0.1 ::1
+    </Location>
+
+    <LocationMatch "^__API_PREFIX__/system/settings/database-connections/drivers$">
+        LimitRequestBody 7340032
+    </LocationMatch>
+
+    # 1.2 MiB 文件 + 64 KiB multipart 开销；先缓冲请求体，再由上游独立校验文件。
+    SetEnvIf Request_URI "^__API_PREFIX__/user-center/upload-avatar$" proxy-sendcl
+    <Location "__API_PREFIX__/user-center/upload-avatar">
+        LimitRequestBody 1323827
+    </Location>
+
+    <LocationMatch "^__API_PREFIX__/remote/sessions/[A-Za-z0-9_-]+/files$">
+        LimitRequestBody 524353536
+    </LocationMatch>
+
+    # 向后端声明此虚拟主机终止的协议。
+    RequestHeader set X-Forwarded-Proto "https"
+    RequestHeader unset Forwarded
+    RequestHeader set X-Forwarded-For "expr=%{REMOTE_ADDR}"
+    RequestHeader set X-Forwarded-Host "expr=%{req:Host}"
+    SetEnvIf Host ":([0-9]{1,5})$" adms_external_port=$1
+    RequestHeader set X-Forwarded-Port "443"
+    RequestHeader set X-Forwarded-Port "%{adms_external_port}e" env=adms_external_port
+    RequestHeader set X-Real-IP "expr=%{REMOTE_ADDR}"
+
+    # mod_headers 的成功表和 always 表独立。先清理上游缓存头，避免错误响应继承静态策略。
+    Header onsuccess unset Cache-Control
+    Header always set Cache-Control "private, no-store"
+    <LocationMatch "^/(?:index\.html)?$">
+        Header always set Cache-Control "no-cache, must-revalidate" "expr=%{REQUEST_STATUS} =~ /^(200|304)$/"
+    </LocationMatch>
+    <LocationMatch "^/web-static/">
+        Header always set Cache-Control "public, max-age=31536000, immutable" "expr=%{REQUEST_STATUS} =~ /^(200|206|304)$/"
+    </LocationMatch>
+
+    # 唯一公开 WebSocket tunnel 必须在通用代理和 SPA fallback 前匹配。
+    ProxyPass /ws/connection unix:/run/devicemanage/gateway/gateway.sock|ws://localhost/ws/connection
+    ProxyPassReverse /ws/connection unix:/run/devicemanage/gateway/gateway.sock|ws://localhost/ws/connection
+
+    # REST API + health probes to the loopback backend.
+    ProxyPassMatch "^__API_PREFIX__/remote/sessions/([A-Za-z0-9_-]+)/files$" "http://127.0.0.1:__BACKEND_PORT____API_PREFIX__/remote/sessions/$1/files" timeout=900 enablereuse=off
+    ProxyPass __API_PREFIX__ http://127.0.0.1:__BACKEND_PORT____API_PREFIX__
+    ProxyPassReverse __API_PREFIX__ http://127.0.0.1:__BACKEND_PORT____API_PREFIX__
+    ProxyPass /healthz http://127.0.0.1:__BACKEND_PORT__/healthz
+    ProxyPassReverse /healthz http://127.0.0.1:__BACKEND_PORT__/healthz
+
+    # 同时授权 symlink 入口和 canonical release 路径。不同 Apache 版本/解析阶段可能
+    # 以其中任一路径执行目录授权；两处都缺失会使根路径落入默认拒绝并返回 403。
+    <Directory __DEPLOY_ROOT__/current/web>
+        Options -Indexes +FollowSymLinks
+        AllowOverride None
+        Require all granted
+
+        RewriteEngine On
+        RewriteCond %{REQUEST_URI} ^/web-static/
+        RewriteCond %{REQUEST_FILENAME} !-f
+        RewriteRule ^ - [R=404,L]
+        RewriteCond %{REQUEST_FILENAME} -f [OR]
+        RewriteCond %{REQUEST_FILENAME} -d
+        RewriteRule ^ - [L]
+        RewriteRule ^ index.html [L]
+    </Directory>
+
+    <Directory __DEPLOY_ROOT__/releases/*/web>
+        Options -Indexes +FollowSymLinks
+        AllowOverride None
+        Require all granted
+
+        # SPA history fallback: serve real files/dirs as-is, route everything else to index.html.
+        RewriteEngine On
+        RewriteCond %{REQUEST_URI} ^/web-static/
+        RewriteCond %{REQUEST_FILENAME} !-f
+        RewriteRule ^ - [R=404,L]
+        RewriteCond %{REQUEST_FILENAME} -f [OR]
+        RewriteCond %{REQUEST_FILENAME} -d
+        RewriteRule ^ - [L]
+        RewriteRule ^ index.html [L]
+    </Directory>
+
+    # Do not let the SPA rewrite swallow proxied paths.
+    ProxyPass /index.html !
+</VirtualHost>

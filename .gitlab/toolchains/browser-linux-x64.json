@@ -1,0 +1,18 @@
+{
+  "playwright": "1.65.1",
+  "packages": [
+    {
+      "name": "chromium-headless-shell",
+      "revision": "1255",
+      "browserVersion": "159.0.8154.6",
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.6/linux64/chrome-headless-shell-linux64.zip",
+      "sha256": "77a6442fd3c8acd3bef9e1067fc26f5ef464277d22f0e8cb58dc3e4077a3e458"
+    },
+    {
+      "name": "ffmpeg",
+      "revision": "1013",
+      "url": "https://playwright.download.prss.microsoft.com/dbazure/download/playwright/builds/ffmpeg/1013/ffmpeg-linux.zip",
+      "sha256": "ee986434d158f74fb5d9c5ff1092026ceedb63f324fe90b5be89460926b7b679"
+    }
+  ]
+}

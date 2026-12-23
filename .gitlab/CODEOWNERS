@@ -1,0 +1,32 @@
+# ADMS-V1 GitLab Code Owners
+#
+# GitLab uses the first CODEOWNERS file found. This file is intentionally stored
+# in .gitlab/ and currently references the only eligible project member.
+
+* @zhenxu
+
+[Backend and Data][1] @zhenxu
+/RDaemon/
+/scripts/sql/
+/conf.yml
+
+[Frontend][1] @zhenxu
+/Web/
+
+[Plugins][1] @zhenxu
+/Plugins/
+
+[Deployment and Security][1] @zhenxu
+/scripts/install/
+/scripts/nginx/
+/.gitlab-ci.yml
+/.gitlab/ci/
+/.gitlab/scripts/
+/.gitlab/systemd/
+/.gitlab/README.md
+/.gitignore
+/.gitattributes
+/.editorconfig
+
+[Project Documentation][1] @zhenxu
+/README.md

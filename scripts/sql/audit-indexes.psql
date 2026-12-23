@@ -1,0 +1,22 @@
+-- 在需审查的业务库中使用 psql -X -v ON_ERROR_STOP=1 -f 执行。本报告不修改数据库。
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL statement_timeout = '15s';
+-- 仅报告缺少完整前缀索引的外键，部分索引、表规模与实际写入负载需人工评估。
+SELECT conrelid::regclass AS referencing_table, conname AS foreign_key,
+       pg_size_pretty(pg_relation_size(conrelid)) AS table_size
+FROM pg_constraint c
+WHERE contype='f' AND NOT EXISTS (
+  SELECT FROM pg_index i JOIN pg_class ix ON ix.oid=i.indexrelid
+  JOIN pg_am am ON am.oid=ix.relam
+  WHERE i.indrelid=c.conrelid AND i.indisvalid AND i.indisready AND i.indpred IS NULL
+    AND am.amname='btree' AND i.indnkeyatts >= cardinality(c.conkey)
+    AND ARRAY(SELECT k FROM unnest(i.indkey) WITH ORDINALITY AS a(k,n)
+              WHERE n <= cardinality(c.conkey) ORDER BY k)
+        = ARRAY(SELECT k FROM unnest(c.conkey) k ORDER BY k)
+) ORDER BY pg_relation_size(conrelid) DESC, referencing_table, foreign_key;
+
+SELECT indrelid::regclass AS indexed_table, indexrelid::regclass AS unusable_index, indisready, indisvalid
+FROM pg_index WHERE NOT indisready OR NOT indisvalid ORDER BY 1,2;
+SELECT conrelid::regclass AS constrained_table, conname AS unvalidated_constraint
+FROM pg_constraint WHERE NOT convalidated ORDER BY 1,2;
+COMMIT;

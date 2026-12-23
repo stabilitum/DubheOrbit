@@ -1,0 +1,32 @@
+version: 1
+components:
+  frontend:
+    path: Web
+    build: pnpm run build
+    verify: pnpm run typecheck
+    artifact: frontend
+  rdaemon:
+    path: RDaemon
+    build: cargo build --release --locked
+    verify: cargo test --locked
+    artifact: rdaemon
+  plugins:
+    path: Plugins
+    build: .gitlab/scripts/compile.sh
+    verify: .gitlab/scripts/verify.sh plugins
+    artifact: plugins
+  idcl-executor:
+    path: Plugins/idclExecutor
+    build: cargo build --manifest-path RDaemon/Cargo.toml --locked --bin idcl-executor
+    verify: cargo test --manifest-path RDaemon/Cargo.toml --locked --bin idcl-executor
+    artifact: rdaemon/idcl-executor
+  recordings-manager:
+    path: Plugins/recordingsManager
+    build: cargo build --manifest-path RDaemon/Cargo.toml --locked --bin recordings-manager
+    verify: cargo test --manifest-path RDaemon/Cargo.toml --locked --bin recordings-manager
+    artifact: rdaemon/recordings-manager
+  extra-connection:
+    path: Plugins/ExtraConnection
+    build: bash Plugins/ExtraConnection/build.sh /tmp/adms-extra-connection
+    verify: go test -mod=vendor ./...
+    artifact: plugins/ExtraConnection/bin/extra-connection

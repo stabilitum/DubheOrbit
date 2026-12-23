@@ -1,0 +1,522 @@
+{
+  "schemaVersion": 1,
+  "version": "0.6.75",
+  "sha256": "d059b27cfb1d13d7b5060362631b573cae53cf81f291eb3328c02bb1017892f4",
+  "typeCount": 7,
+  "profileCount": 8,
+  "baseTypes": [
+    {
+      "id": "mongodb",
+      "label": "MongoDB (Legacy)",
+      "runtime": "agent",
+      "profiles": [
+        "mongodb"
+      ]
+    },
+    {
+      "id": "mysql",
+      "label": "MySQL",
+      "runtime": "native",
+      "profiles": [
+        "mysql",
+        "mariadb"
+      ]
+    },
+    {
+      "id": "oracle",
+      "label": "Oracle",
+      "runtime": "agent",
+      "profiles": [
+        "oracle"
+      ]
+    },
+    {
+      "id": "postgres",
+      "label": "PostgreSQL",
+      "runtime": "native",
+      "profiles": [
+        "postgres"
+      ]
+    },
+    {
+      "id": "redis",
+      "label": "Redis",
+      "runtime": "native",
+      "profiles": [
+        "redis"
+      ]
+    },
+    {
+      "id": "snowflake",
+      "label": "Snowflake",
+      "runtime": "agent",
+      "profiles": [
+        "snowflake"
+      ]
+    },
+    {
+      "id": "sqlserver",
+      "label": "SQL Server",
+      "runtime": "native",
+      "profiles": [
+        "sqlserver"
+      ]
+    }
+  ],
+  "profiles": [
+    {
+      "executor": "mariadb",
+      "distribution": null,
+      "requiredVersion": "3.5.7",
+      "installedVersion": "3.5.7",
+      "id": "mysql",
+      "label": "MySQL",
+      "dbType": "mysql",
+      "category": "sql",
+      "port": 3306,
+      "defaultUser": "root",
+      "defaultHost": "",
+      "upstreamParameters": "",
+      "parameters": [
+        {
+          "key": "database",
+          "label": "数据库名"
+        }
+      ],
+      "driver": "mysql",
+      "driverVersion": null,
+      "runtime": "native",
+      "dialect": "MySQL",
+      "upstreamLevel": "operate",
+      "upstreamOperations": [
+        "dataTransfer",
+        "databaseCreate",
+        "diagram",
+        "fieldLineage",
+        "metadataBrowse",
+        "objectBrowser",
+        "objectSource",
+        "queryExecution",
+        "schemaSearch",
+        "sqlExplain",
+        "sqlFileExecution",
+        "tableDataEdit",
+        "tableImport",
+        "tableStructureEdit",
+        "userAdmin"
+      ],
+      "networkOnly": true,
+      "status": "adapted",
+      "reason": "已适配试连、对象浏览、查询分页、事务和取消；尚未通过真实实例验证",
+      "operations": [
+        "test_connection",
+        "schemas",
+        "tables",
+        "columns",
+        "query",
+        "next",
+        "release",
+        "begin",
+        "commit",
+        "rollback",
+        "cancel",
+        "grid",
+        "update",
+        "design",
+        "apply"
+      ],
+      "verified": false
+    },
+    {
+      "executor": "postgres",
+      "distribution": null,
+      "requiredVersion": "42.7.10",
+      "installedVersion": "42.7.10",
+      "id": "postgres",
+      "label": "PostgreSQL",
+      "dbType": "postgres",
+      "category": "sql",
+      "port": 5432,
+      "defaultUser": "postgres",
+      "defaultHost": "",
+      "upstreamParameters": "",
+      "parameters": [
+        {
+          "key": "database",
+          "label": "数据库名"
+        }
+      ],
+      "driver": "postgres",
+      "driverVersion": null,
+      "runtime": "native",
+      "dialect": "PostgreSQL",
+      "upstreamLevel": "operate",
+      "upstreamOperations": [
+        "dataTransfer",
+        "databaseCreate",
+        "diagram",
+        "fieldLineage",
+        "metadataBrowse",
+        "objectBrowser",
+        "objectSource",
+        "queryExecution",
+        "schemaSearch",
+        "sqlExplain",
+        "sqlFileExecution",
+        "tableDataEdit",
+        "tableImport",
+        "tableStructureEdit",
+        "userAdmin"
+      ],
+      "networkOnly": true,
+      "status": "adapted",
+      "reason": "已适配试连、对象浏览、查询分页、事务和取消；尚未通过真实实例验证",
+      "operations": [
+        "test_connection",
+        "schemas",
+        "tables",
+        "columns",
+        "query",
+        "next",
+        "release",
+        "begin",
+        "commit",
+        "rollback",
+        "cancel",
+        "grid",
+        "update",
+        "design",
+        "apply"
+      ],
+      "verified": false
+    },
+    {
+      "executor": "redis",
+      "distribution": null,
+      "requiredVersion": "1.9.3",
+      "installedVersion": "1.9.3",
+      "id": "redis",
+      "label": "Redis",
+      "dbType": "redis",
+      "category": "document",
+      "port": 6379,
+      "defaultUser": "",
+      "defaultHost": "",
+      "upstreamParameters": "",
+      "parameters": [
+        {
+          "key": "database",
+          "label": "数据库编号"
+        }
+      ],
+      "driver": "redis",
+      "driverVersion": null,
+      "runtime": "native",
+      "dialect": null,
+      "upstreamLevel": "connect",
+      "upstreamOperations": [
+        "queryExecution"
+      ],
+      "networkOnly": true,
+      "status": "adapted",
+      "reason": "已适配单机 TLS 认证、键扫描、TTL、单键只读命令、字符串分段读取与新建；尚未通过真实实例验证",
+      "operations": [
+        "test_connection",
+        "keys",
+        "value",
+        "createkey",
+        "keycommand"
+      ],
+      "verified": false
+    },
+    {
+      "executor": "mongodb",
+      "distribution": null,
+      "requiredVersion": "3.12.14",
+      "installedVersion": "3.12.14",
+      "id": "mongodb",
+      "label": "MongoDB",
+      "dbType": "mongodb",
+      "category": "document",
+      "port": 27017,
+      "defaultUser": "",
+      "defaultHost": "",
+      "upstreamParameters": "",
+      "parameters": [
+        {
+          "key": "database",
+          "label": "数据库名"
+        },
+        {
+          "key": "authSource",
+          "label": "认证库"
+        }
+      ],
+      "driver": "mongodb",
+      "driverVersion": "0.1.99",
+      "runtime": "agent",
+      "dialect": null,
+      "upstreamLevel": "connect",
+      "upstreamOperations": [
+        "dataTransfer",
+        "objectBrowser",
+        "queryExecution"
+      ],
+      "networkOnly": true,
+      "status": "adapted",
+      "reason": "已适配认证、集合浏览、文档分页、插入和条件替换；尚未通过真实实例验证",
+      "operations": [
+        "test_connection",
+        "databases",
+        "collections",
+        "documents",
+        "insert",
+        "replace"
+      ],
+      "verified": false
+    },
+    {
+      "executor": "sqlserver",
+      "distribution": null,
+      "requiredVersion": "13.2.1.jre11",
+      "installedVersion": "13.2.1.jre11",
+      "id": "sqlserver",
+      "label": "SQL Server",
+      "dbType": "sqlserver",
+      "category": "sql",
+      "port": 1433,
+      "defaultUser": "sa",
+      "defaultHost": "",
+      "upstreamParameters": "",
+      "parameters": [
+        {
+          "key": "database",
+          "label": "数据库名"
+        }
+      ],
+      "driver": "sqlserver",
+      "driverVersion": null,
+      "runtime": "native",
+      "dialect": "SQL Server",
+      "upstreamLevel": "operate",
+      "upstreamOperations": [
+        "dataTransfer",
+        "databaseCreate",
+        "diagram",
+        "fieldLineage",
+        "metadataBrowse",
+        "objectBrowser",
+        "objectSource",
+        "queryExecution",
+        "schemaSearch",
+        "sqlExplain",
+        "sqlFileExecution",
+        "tableDataEdit",
+        "tableImport",
+        "tableStructureEdit"
+      ],
+      "networkOnly": true,
+      "status": "adapted",
+      "reason": "已适配试连、对象浏览、查询分页、事务和取消；尚未通过真实实例验证",
+      "operations": [
+        "test_connection",
+        "schemas",
+        "tables",
+        "columns",
+        "query",
+        "next",
+        "release",
+        "begin",
+        "commit",
+        "rollback",
+        "cancel"
+      ],
+      "verified": false
+    },
+    {
+      "executor": "oracle",
+      "distribution": null,
+      "requiredVersion": "2.9.0",
+      "installedVersion": "2.9.0",
+      "id": "oracle",
+      "label": "Oracle",
+      "dbType": "oracle",
+      "category": "sql",
+      "port": 1521,
+      "defaultUser": "system",
+      "defaultHost": "",
+      "upstreamParameters": "",
+      "parameters": [
+        {
+          "key": "serviceName",
+          "label": "服务名"
+        }
+      ],
+      "driver": "oracle",
+      "driverVersion": "0.1.81",
+      "runtime": "agent",
+      "dialect": "Oracle",
+      "upstreamLevel": "operate",
+      "upstreamOperations": [
+        "dataTransfer",
+        "diagram",
+        "driverManagement",
+        "fieldLineage",
+        "metadataBrowse",
+        "objectBrowser",
+        "objectSource",
+        "queryExecution",
+        "schemaSearch",
+        "sqlExplain",
+        "sqlFileExecution",
+        "tableDataEdit",
+        "tableImport",
+        "tableStructureEdit"
+      ],
+      "networkOnly": true,
+      "status": "adapted",
+      "reason": "已适配试连、对象浏览、查询分页、事务和取消；尚未通过真实实例验证",
+      "operations": [
+        "test_connection",
+        "schemas",
+        "tables",
+        "columns",
+        "query",
+        "next",
+        "release",
+        "begin",
+        "commit",
+        "rollback",
+        "cancel"
+      ],
+      "verified": false
+    },
+    {
+      "executor": "mariadb",
+      "distribution": null,
+      "requiredVersion": "3.5.7",
+      "installedVersion": "3.5.7",
+      "id": "mariadb",
+      "label": "MariaDB",
+      "dbType": "mysql",
+      "category": "sql",
+      "port": 3306,
+      "defaultUser": "root",
+      "defaultHost": "",
+      "upstreamParameters": "",
+      "parameters": [
+        {
+          "key": "database",
+          "label": "数据库名"
+        }
+      ],
+      "driver": "mysql",
+      "driverVersion": null,
+      "runtime": "native",
+      "dialect": "MySQL",
+      "upstreamLevel": "operate",
+      "upstreamOperations": [
+        "dataTransfer",
+        "databaseCreate",
+        "diagram",
+        "fieldLineage",
+        "metadataBrowse",
+        "objectBrowser",
+        "objectSource",
+        "queryExecution",
+        "schemaSearch",
+        "sqlExplain",
+        "sqlFileExecution",
+        "tableDataEdit",
+        "tableImport",
+        "tableStructureEdit",
+        "userAdmin"
+      ],
+      "networkOnly": true,
+      "status": "adapted",
+      "reason": "已适配试连、对象浏览、查询分页、事务和取消；尚未通过真实实例验证",
+      "operations": [
+        "test_connection",
+        "schemas",
+        "tables",
+        "columns",
+        "query",
+        "next",
+        "release",
+        "begin",
+        "commit",
+        "rollback",
+        "cancel",
+        "grid",
+        "update",
+        "design",
+        "apply"
+      ],
+      "verified": false
+    },
+    {
+      "executor": "snowflake",
+      "distribution": null,
+      "requiredVersion": "3.28.0",
+      "installedVersion": "3.28.0",
+      "id": "snowflake",
+      "label": "Snowflake",
+      "dbType": "snowflake",
+      "category": "analytics",
+      "port": 443,
+      "defaultUser": "",
+      "defaultHost": "",
+      "upstreamParameters": "",
+      "parameters": [
+        {
+          "key": "account",
+          "label": "账户标识"
+        },
+        {
+          "key": "warehouse",
+          "label": "仓库"
+        },
+        {
+          "key": "database",
+          "label": "数据库名"
+        },
+        {
+          "key": "schema",
+          "label": "模式名"
+        }
+      ],
+      "driver": "snowflake",
+      "driverVersion": "0.1.96",
+      "runtime": "agent",
+      "dialect": null,
+      "upstreamLevel": "operate",
+      "upstreamOperations": [
+        "databaseCreate",
+        "driverManagement",
+        "metadataBrowse",
+        "objectBrowser",
+        "queryExecution",
+        "schemaSearch",
+        "sqlFileExecution",
+        "tableDataEdit"
+      ],
+      "networkOnly": true,
+      "status": "adapted",
+      "reason": "已适配试连、对象浏览、查询分页、事务和取消；尚未通过真实实例验证",
+      "operations": [
+        "test_connection",
+        "schemas",
+        "tables",
+        "columns",
+        "query",
+        "next",
+        "release",
+        "begin",
+        "commit",
+        "rollback",
+        "cancel"
+      ],
+      "verified": false
+    }
+  ]
+}

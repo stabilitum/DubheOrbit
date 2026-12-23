@@ -1,0 +1,74 @@
+[
+  {
+    "name": "bubblewrap",
+    "version": "0.8.0-2+deb12u1",
+    "url": "https://deb.debian.org/debian-security/pool/updates/main/b/bubblewrap/bubblewrap_0.8.0-2+deb12u1_amd64.deb",
+    "sha256": "3cc9134a3286ad01a323dcd924ba123eb634cefaeec82d774257e06308aeaadb"
+  },
+  {
+    "name": "libatk-bridge2.0-0",
+    "version": "2.46.0-5",
+    "url": "https://deb.debian.org/debian/pool/main/a/at-spi2-core/libatk-bridge2.0-0_2.46.0-5_amd64.deb",
+    "sha256": "fbb07714fdd3fdee7b63fd8595053f4fa8021d8e350a5de6281c6ce7cd4f158f"
+  },
+  {
+    "name": "libatk1.0-0",
+    "version": "2.46.0-5",
+    "url": "https://deb.debian.org/debian/pool/main/a/at-spi2-core/libatk1.0-0_2.46.0-5_amd64.deb",
+    "sha256": "909dd661e03760a9ba1529bfc772f259cec8431999ee38b7c5521186237cdd98"
+  },
+  {
+    "name": "libatspi2.0-0",
+    "version": "2.46.0-5",
+    "url": "https://deb.debian.org/debian/pool/main/a/at-spi2-core/libatspi2.0-0_2.46.0-5_amd64.deb",
+    "sha256": "1c0332f3b712a8e5ee56800bbcab83a8f92098874094f2b0bdfd6b7fd45e8b83"
+  },
+  {
+    "name": "libgbm1",
+    "version": "22.3.6-1+deb12u2",
+    "url": "https://deb.debian.org/debian/pool/main/m/mesa/libgbm1_22.3.6-1+deb12u2_amd64.deb",
+    "sha256": "4323840f2b7b3e108990848529125d99c0956ae5a854c1e0568ed08c8faeaa2e"
+  },
+  {
+    "name": "libnspr4",
+    "version": "2:4.35-1",
+    "url": "https://deb.debian.org/debian/pool/main/n/nspr/libnspr4_4.35-1_amd64.deb",
+    "sha256": "6cca09767e94e4b5d2888ef31ad797bd3e7cec27fbbe98b49b10d4884746ce77"
+  },
+  {
+    "name": "libnss3",
+    "version": "2:3.87.1-1+deb12u4",
+    "url": "https://deb.debian.org/debian-security/pool/updates/main/n/nss/libnss3_3.87.1-1+deb12u4_amd64.deb",
+    "sha256": "666bce4768414a6a79d2dacb1549f922cedb1facd373790a477e12739878284e"
+  },
+  {
+    "name": "libwayland-server0",
+    "version": "1.21.0-1",
+    "url": "https://deb.debian.org/debian/pool/main/w/wayland/libwayland-server0_1.21.0-1_amd64.deb",
+    "sha256": "df0396221d7b794496a687ec61fae82b6465648bc0ab6501ba0a5ed7f56eb8d6"
+  },
+  {
+    "name": "libxcomposite1",
+    "version": "1:0.4.5-1",
+    "url": "https://deb.debian.org/debian/pool/main/libx/libxcomposite/libxcomposite1_0.4.5-1_amd64.deb",
+    "sha256": "4c26ebf519d2ebc22fc1416dee45e12c4c4ef68aa9b2ed890356830df42b652a"
+  },
+  {
+    "name": "libxi6",
+    "version": "2:1.8-1+b1",
+    "url": "https://deb.debian.org/debian/pool/main/libx/libxi/libxi6_1.8-1+b1_amd64.deb",
+    "sha256": "6c2fb5f241b311788990122c6e693915867cd8ed9d6da2e3524aec7ed3cdb4c0"
+  },
+  {
+    "name": "libxkbcommon0",
+    "version": "1.5.0-1",
+    "url": "https://deb.debian.org/debian/pool/main/libx/libxkbcommon/libxkbcommon0_1.5.0-1_amd64.deb",
+    "sha256": "e3fe045b9a33a101de1c5a912a4a10928db055c3f68930f47eccbb44d7c7d54e"
+  },
+  {
+    "name": "libxrandr2",
+    "version": "2:1.5.2-2+b1",
+    "url": "https://deb.debian.org/debian/pool/main/libx/libxrandr/libxrandr2_1.5.2-2+b1_amd64.deb",
+    "sha256": "e2e10b672085ddf1d294cd689ed21bde5899325fd13626c2614b7d7b2d49a808"
+  }
+]

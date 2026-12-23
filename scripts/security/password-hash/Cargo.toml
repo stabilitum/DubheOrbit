@@ -1,0 +1,10 @@
+[package]
+name = "adms-password-hash"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[dependencies]
+argon2 = { version = "0.5", features = ["std"] }
+rand_core = { version = "0.6", features = ["getrandom"] }

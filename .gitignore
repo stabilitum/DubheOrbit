@@ -1,0 +1,118 @@
+# Runtime and dependency output
+node_modules/
+**/node_modules/
+**/target/
+# Runtime-generated upload storage (system logo, etc.)
+**/data/uploads/
+**/dist/
+**/build/
+**/.vite/
+**/.vite-temp/
+**/coverage/
+**/.cache/
+**/runtime/
+**/*.log
+**/*.tmp
+**/*.pid
+**/__pycache__/
+**/*.pyc
+
+# Local-only Windows orchestration and debug helpers
+scripts/config/
+start-dev.bat
+start-*.bat
+export-*.bat
+
+# Documentation and non-build project memory
+Docs/
+*.md
+!/README.md
+**/doc/
+**/docs/
+**/README
+**/README.*
+!Web/README.md
+!/README.md
+!.gitlab/README.md
+!Plugins/recordingsManager/README.md
+**/CONTRIBUTING
+**/CONTRIBUTING.*
+!/CONTRIBUTING.md
+# 迁移适用状态清单：中英文文件名易漂移，故与 README 同级显式纳入跟踪。
+!/scripts/sql/MIGRATIONS.md
+!Plugins/snmpWatcher/scripts/sql/MIGRATIONS.md
+!Plugins/storageExecutor/scripts/sql/MIGRATIONS.md
+**/LICENSE
+**/LICENSE.*
+**/NOTICE
+**/NOTICE.*
+# Windows Git 忽略大小写，保留同名业务路由。
+!Web/src/routes/(main)/(app)/system/notice/
+**/CHANGELOG
+**/CHANGELOG.*
+
+# Read-only reference source trees, not part of remote build/package
+Reference/
+guacamole-client-1.6.0/
+guacamole-server-1.6.0/
+next-terminal-3.1.1/
+Plugins/baseConnection/src/guacd-docker/
+
+# Large archives, screenshots, scratch artifacts
+*.tar.gz
+*.zip
+*.7z
+*.rar
+/rem2.png
+-C
+remote-test-logs/
+.ci-logs/
+.adms-pipeline-inputs
+
+# Environment files
+**/.env
+*.env
+**/.env.example
+**/.env.development
+*.env.local
+*.env.*.local
+Web/.env.local
+Web/.env.*.local
+# 开发态默认环境：**刻意纳入跟踪**。它只含非敏感的开发默认值（应用标题、同源 API 前缀与
+# 开关），不含任何密钥、令牌或口令；提交它是为了让新成员 `pnpm run dev` 不因缺少 env 而
+# 直接渲染"配置错误"页（台账 FIX-18）。生产值仍由部署期注入，绝不落入本文件。
+!Web/.env.development
+Daemon/.env
+Daemon/.env.local
+Daemon/.env.*.local
+
+# Local private material and one-off helpers. Public test certificates are managed outside the
+# code repository under the workspace-root Certs/ directory.
+/Certs/*.key
+/.ci-ssh.py
+
+# IDE and OS noise
+.idea/
+.vscode/
+**/.cursor/
+.DS_Store
+Thumbs.db
+Plugins/recordingsManager/.build/
+Plugins/recordingsManager/bin/
+!Plugins/recordingsManager/vendor/
+!Plugins/recordingsManager/vendor/*.xz
+!Plugins/recordingsManager/vendor/*.asc
+!Plugins/recordingsManager/vendor/LICENSE.txt
+!Plugins/recordingsManager/vendor/*.tar.gz
+!Plugins/recordingsManager/vendor/*-LICENSE.txt
+!Plugins/recordingsManager/vendor/media-dependencies.json
+
+Plugins/baseConnection/freerdp-runtime/
+!Plugins/baseConnection/vendor/
+!Plugins/baseConnection/vendor/freerdp-*.tar.xz
+/.ci-krb5-sdk/
+
+!Plugins/ExtraConnection/dbx/modules/*.zip
+
+!Plugins/ExtraConnection/dbx/jdbc/modules/*.tar.gz
+!Plugins/ExtraConnection/dbx/jdbc/modules/*.jar

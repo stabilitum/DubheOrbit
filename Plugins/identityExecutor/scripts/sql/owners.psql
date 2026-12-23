@@ -1,0 +1,20 @@
+SELECT pg_advisory_xact_lock(hashtextextended('adms:identity-install',0));
+DO $$ BEGIN
+  IF current_database()<>'device_manage' OR EXISTS (
+    SELECT FROM pg_namespace WHERE nspname IN ('identity','auth','auth_audit')
+      AND nspowner<>'adms_auth_owner'::regrole
+  ) THEN RAISE EXCEPTION '目标库或身份 Schema 属主不正确'; END IF;
+  IF EXISTS (SELECT FROM data.credential_change_decisions) THEN
+    RAISE EXCEPTION '请先在旧版本排空凭据决议';
+  END IF;
+END $$;
+CREATE SCHEMA IF NOT EXISTS identity AUTHORIZATION adms_auth_owner;
+CREATE SCHEMA IF NOT EXISTS auth AUTHORIZATION adms_auth_owner;
+CREATE SCHEMA IF NOT EXISTS auth_audit AUTHORIZATION adms_auth_owner;
+REVOKE ALL ON SCHEMA identity, auth, auth_audit FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES FOR ROLE adms_auth_owner REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+GRANT CREATE ON DATABASE device_manage TO adms_auth_owner;
+GRANT USAGE ON SCHEMA api TO adms_auth_owner;
+GRANT EXECUTE ON FUNCTION api.lock_identity_realm(uuid,bigint) TO adms_auth_owner;
+REVOKE EXECUTE ON FUNCTION api.lock_identity_realm(uuid,bigint) FROM PUBLIC,"AuroraDVM_User";
+SET ROLE adms_auth_owner;

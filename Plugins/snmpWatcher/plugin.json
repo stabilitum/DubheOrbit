@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "snmp-watcher",
+  "name": "SNMP Watcher",
+  "version": "1.0.0",
+  "type": "built-in",
+  "category": "monitoring",
+  "entry": "bin/snmp-watcher-runner",
+  "executor": "bin/snmp-executor",
+  "runtime": "linux",
+  "runtimeMode": "spring-bean",
+  "enabledByDefault": true,
+  "description": "Linux-only built-in SNMP watcher plugin for SNMP v1/v2c/v3 polling, GET/WALK collection, trap ingestion, sample normalization and health monitoring.",
+  "capabilities": [
+    "snmp-v1-polling",
+    "snmp-v2c-polling",
+    "snmp-v3-polling",
+    "snmp-get-batching",
+    "snmp-walk-getbulk",
+    "snmp-trap-listener",
+    "snmp-sample-store",
+    "snmp-health-monitor"
+  ],
+  "ipc": {
+    "transport": "unix-socket",
+    "protocol": "http-min",
+    "path": "/run/devicemanage/snmp-watcher/worker.sock"
+  },
+  "executionPlane": {
+    "database": "adms_snmp",
+    "socketPath": "/run/devicemanage/snmp-watcher/executor.sock"
+  },
+  "runtimeData": {
+    "path": "runtime"
+  }
+}

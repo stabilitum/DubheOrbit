@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# 固定 Bash 部署 adapter：只允许五个预定义阶段，不接受任意命令或路径。
+phase="${1:-}"
+case "$phase" in
+  preflight|build-frontend|build-rdaemon|build-plugins|activate) ;;
+  *) printf '[adms-ci][error] 部署阶段不在固定 allowlist：%s\n' "$phase" >&2; exit 2 ;;
+esac
+
+project="${CI_PROJECT_DIR:-}"
+[[ "$project" == /* && -d "$project/.git" ]] || {
+  printf '[adms-ci][error] CI_PROJECT_DIR 不是有效 checkout\n' >&2
+  exit 1
+}
+project="$(readlink -f -- "$project")"
+operator="${SUDO_USER:-}"
+[[ -n "$operator" && "$operator" != root ]] || {
+  printf '[adms-ci][error] 缺少非 root 的受控调用者\n' >&2
+  exit 1
+}
+[[ "$(id -u "$operator" 2>/dev/null || printf 0)" != 0 ]] || {
+  printf '[adms-ci][error] 拒绝 root 调用者\n' >&2
+  exit 1
+}
+[[ "${CI_DEFAULT_BRANCH:-main}" == main && "${CI_COMMIT_BRANCH:-}" == main ]] || {
+  printf '[adms-ci][error] 部署 adapter 只接受 main\n' >&2
+  exit 1
+}
+[[ "${CI_PIPELINE_SOURCE:-}" == api || "${CI_PIPELINE_SOURCE:-}" == web ]] || {
+  printf '[adms-ci][error] 部署 adapter 只接受 api/web 流水线\n' >&2
+  exit 1
+}
+
+operator_home="$(getent passwd "$operator" | awk -F: '{print $6}')"
+[[ -n "$operator_home" ]] || { printf '[adms-ci][error] 无法解析调用者 HOME\n' >&2; exit 1; }
+operator_path="$operator_home/.cargo/bin:/usr/local/cargo/bin:/opt/rust/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export ADMS_LIFECYCLE_OPERATOR="$operator" ADMS_OPERATOR_HOME="$operator_home" ADMS_OPERATOR_PATH="$operator_path"
+
+case "$phase" in
+  preflight)
+    exec bash "$project/.gitlab/scripts/preflight.sh" deploy
+    ;;
+  build-frontend)
+    exec runuser -u "$operator" --preserve-environment -- env HOME="$operator_home" PATH="$operator_path" bash "$project/.gitlab/scripts/build.sh" frontend
+    ;;
+  build-rdaemon)
+    exec runuser -u "$operator" --preserve-environment -- env HOME="$operator_home" PATH="$operator_path" bash "$project/.gitlab/scripts/build.sh" rdaemon
+    ;;
+  build-plugins)
+    exec runuser -u "$operator" --preserve-environment -- env HOME="$operator_home" PATH="$operator_path" bash "$project/.gitlab/scripts/build.sh" plugins
+    ;;
+  activate)
+    exec bash "$project/.gitlab/scripts/deploy.sh"
+    ;;
+esac

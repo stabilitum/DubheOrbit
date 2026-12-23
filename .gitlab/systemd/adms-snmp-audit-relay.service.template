@@ -1,0 +1,45 @@
+[Unit]
+Description=ADMS SNMP audit relay (adms_snmp -> main DB audit)
+# 只有在**可执行文件**就绪后才尝试启动：避免在半成品目录上反复失败。
+ConditionPathExists=__DEPLOY_ROOT__/current/Plugins/snmpWatcher/bin/snmp-audit-relay
+# 凭据未就绪时由 systemd **跳过启动**（condition failed），而不是反复失败重启。
+# 这是对"无限重启"的正面防御：反复重启会把日志刷满，并掩盖真正原因。
+ConditionPathExists=__DEPLOY_ROOT__/shared/.snmp-audit-relay-db-password
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 与 lib.sh 的 ADMS_SNMP_RELAY_USER 保持一致（该常量是唯一事实源）。
+User=adms-snmp-relay
+Group=adms-snmp-relay
+# 只给**路径**，密钥本体始终留在 0600 文件里（不进环境变量、不进 URL）。
+Environment=ADMS_SNMP_RELAY_MAIN_PASSWORD_FILE=__DEPLOY_ROOT__/shared/.snmp-audit-relay-db-password
+Environment=ADMS_SNMP_RELAY_SNMP_PASSWORD_FILE=__DEPLOY_ROOT__/shared/.snmp-audit-relay-db-password
+Environment=RUST_LOG=info
+ExecStart=__DEPLOY_ROOT__/current/Plugins/snmpWatcher/bin/snmp-audit-relay
+Restart=on-failure
+RestartSec=10s
+# 稳态是每 30 秒一轮；给足启动窗口，避免慢启动被误杀。
+TimeoutStartSec=60s
+TimeoutStopSec=15s
+
+# 加固（与其他执行面 unit 保持一致）
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

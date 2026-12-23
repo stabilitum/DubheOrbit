@@ -1,0 +1,17 @@
+-- 由独立安全管理渠道使用数据库所有者执行；用户名须通过带引号的 psql 变量传入。
+\set ON_ERROR_STOP on
+BEGIN;
+SET LOCAL search_path=pg_catalog;
+SELECT set_config('adms.review_candidate', :'username', true);
+DO $$
+DECLARE candidate data.iam_users%ROWTYPE;
+BEGIN
+    SELECT u.* INTO STRICT candidate FROM data.iam_users u JOIN data.tenants t ON t.id=u.tenant_id
+        WHERE u.username=current_setting('adms.review_candidate') AND u.status AND NOT u.bootstrap_admin AND t.is_system AND t.enabled
+        FOR SHARE OF u,t;
+    INSERT INTO audit.emergency_reviewers(user_id,authz_version) VALUES(candidate.id,candidate.authz_version)
+        ON CONFLICT(user_id) DO UPDATE SET authz_version=EXCLUDED.authz_version;
+    PERFORM audit.append_command_audit('platform.emergency.reviewer.appointed','user',candidate.id,
+        jsonb_build_object('databaseOperator',session_user,'version',candidate.authz_version),floor(extract(epoch FROM clock_timestamp())*1000)::bigint);
+END $$;
+COMMIT;

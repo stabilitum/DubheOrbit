@@ -1,0 +1,37 @@
+[Unit]
+Description=ADMS Notification Executor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=adms-notify
+Group=adms-notify
+SupplementaryGroups=adms-release-read adms-notify-client
+WorkingDirectory=__DEPLOY_ROOT__/current
+Environment=NOTIFICATION_EXECUTOR_CONFIG=__DEPLOY_ROOT__/shared/plugin-config/notification-executor/executor.json
+Environment=RUST_LOG=info
+ExecStartPre=+/usr/bin/install -d -o adms-notify -g adms-notify-client -m 0750 /run/devicemanage/notification-executor
+ExecStartPre=+/usr/bin/chown adms-notify:adms-notify-client /run/devicemanage/notification-executor
+ExecStartPre=+/usr/bin/chmod 0750 /run/devicemanage/notification-executor
+ExecStart=__DEPLOY_ROOT__/current/Plugins/notificationExecutor/bin/notification-executor
+Restart=on-failure
+RestartSec=3s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+NoNewPrivileges=true
+PrivateTmp=true
+StateDirectory=adms-notification-receipts
+StateDirectoryMode=0700
+UMask=0077
+ProtectHome=true
+ProtectSystem=strict
+ReadOnlyPaths=__DEPLOY_ROOT__/current __DEPLOY_ROOT__/shared/plugin-config/notification-executor
+ReadWritePaths=/run/devicemanage/notification-executor
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

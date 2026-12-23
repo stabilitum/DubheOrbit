@@ -1,0 +1,22 @@
+{
+  "server": {
+    "socketPath": "/run/devicemanage/storage-executor/control.sock"
+  },
+  "database": {
+    "url": "__STORAGE_DATABASE_URL__"
+  },
+  "storage": {
+    "localRoot": "__STORAGE_LOCAL_ROOT__",
+    "capabilityTtlSeconds": 300,
+    "readCapabilityTtlSeconds": 3600,
+    "maxChunkBytes": 1048576,
+    "workerIntervalSeconds": 5,
+    "jobLeaseSeconds": 120
+  },
+  "security": {
+    "callerSecrets": {
+      "adms-rdaemon": "__STORAGE_EXECUTOR_RDAEMON_HMAC__",
+      "adms-recordings": "__STORAGE_EXECUTOR_RECORDINGS_HMAC__"
+    }
+  }
+}

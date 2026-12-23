@@ -1,0 +1,35 @@
+[Unit]
+Description=ADMS SNMP-Watcher Database Execution Plane
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=adms-snmp
+Group=adms-snmp
+SupplementaryGroups=adms-rdaemon-snmp adms-notify-client
+WorkingDirectory=__DEPLOY_ROOT__/current
+Environment=SNMP_EXECUTOR_CONFIG=__DEPLOY_ROOT__/shared/plugin-config/snmp-watcher/executor.json
+Environment=RUST_LOG=info
+Environment=ADMS_NOTIFICATION_SOCKET_PATH=/run/devicemanage/notification-executor/control.sock
+Environment=ADMS_NOTIFICATION_CREDENTIAL_PATH=__DEPLOY_ROOT__/shared/plugin-config/notification-clients/snmp.hmac
+ExecStartPre=+/usr/bin/install -d -o adms-snmp -g adms-rdaemon-snmp -m 0750 /run/devicemanage/snmp-watcher
+ExecStartPre=+/usr/bin/chown adms-snmp:adms-rdaemon-snmp /run/devicemanage/snmp-watcher
+ExecStartPre=+/usr/bin/chmod 0750 /run/devicemanage/snmp-watcher
+ExecStart=__DEPLOY_ROOT__/current/Plugins/snmpWatcher/bin/snmp-executor
+Restart=on-failure
+RestartSec=3s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadOnlyPaths=__DEPLOY_ROOT__/current __DEPLOY_ROOT__/shared/plugin-config/snmp-watcher/executor.json __DEPLOY_ROOT__/shared/plugin-config/snmp-watcher/credential.key __DEPLOY_ROOT__/shared/plugin-config/notification-clients/snmp.hmac
+ReadWritePaths=/run/devicemanage/snmp-watcher
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
