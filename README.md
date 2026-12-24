@@ -1,4 +1,4 @@
-# ADMS-V1 / AuroraDeviceManage
+# ADMS-V1 / DubheOrbit
 
 ADMS-V1 是一个面向设备资产管理、远程连接、SNMP 监控、告警自动化和 IAM 权限治理的一体化运维控制平台。
 
